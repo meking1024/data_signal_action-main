@@ -1,0 +1,52 @@
+# SearXNG 本地实例配置（供项目新闻检索使用）
+# 用途：零成本聚合搜索渠道，替代付费 API Key。
+# 启动：见同目录 README.md
+use_default_settings: true
+
+general:
+  instance_name: "local-searxng"
+  debug: false
+
+server:
+  # 不在仓库里放真实密钥：启动时用 -e SEARXNG_SECRET=$(openssl rand -hex 32) 覆盖（见 README）
+  secret_key: "CHANGE_ME_LOCAL_ONLY"
+  limiter: false
+  public_instance: false
+  image_proxy: false
+
+search:
+  safe_search: 0
+  default_lang: "zh-CN"
+  # 关键：项目通过 JSON 接口取结果，必须在默认 html 之外开启 json
+  formats:
+    - html
+    - json
+
+outgoing:
+  request_timeout: 6.0
+  max_request_timeout: 12.0
+  # 容器内走宿主机 Clash 代理（Docker Desktop 的 host.docker.internal）
+  # 7897 只是本机示例端口；换机器/换代理端口时改这里或注释掉本段直连
+  proxies:
+    all://:
+      - http://host.docker.internal:7897
+
+# 项目的时间窗过滤依赖 publishedDate：通用引擎多数不带日期，
+# 所以必须同时开 news 类引擎，否则「最新消息 / 公司公告」两个维度会被全部过滤掉。
+engines:
+  - name: google
+    disabled: false
+  - name: bing
+    disabled: false
+  - name: duckduckgo
+    disabled: false
+  - name: google news
+    disabled: false
+  - name: bing news
+    disabled: false
+  - name: baidu
+    disabled: false
+  - name: sogou
+    disabled: false
+  - name: 360search
+    disabled: false
