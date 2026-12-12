@@ -100,3 +100,6 @@ docs/specs/
 /docs/assets/all_2026-01-13_221547.gif
 /docs/assets/dsa_vi/darklogo.psd
 /docs/assets/dsa_vi/lightlogo.psd
+
+# 本地 Claude 配置与会话数据
+.claude/
