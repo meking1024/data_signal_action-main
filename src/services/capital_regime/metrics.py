@@ -80,7 +80,7 @@ def compute_e1_pe_percentile(df: pd.DataFrame, as_of: date | str | None) -> Read
     }
     note = None
     if n < 1250:
-        note = f"数据源仅提供 {n} 个交易日的历史，5 年窗口未满足，分位仅供短期参考。"
+        note = f"数据源仅 {n} 个交易日，5 年主窗口未满足；先看 window_days，分位仅供短期参考。"
     return Reading(round(pct, 2), _iso(latest["date"]), DataStatus.OK, detail, note)
 
 
@@ -188,7 +188,7 @@ def compute_e6_gap(dr007_reading: Reading, as_of: date | str | None) -> Reading:
     }
     note = None
     if segment.anchor_type == "overnight":
-        note = "2026-11-02 起锚为隔夜逆回购；与之前的 7 天逆回购口径不可直接比较。"
+        note = "2026-11-02 起锚为隔夜逆回购；断点两侧不可直接比较，也不可合并回测。"
     return Reading(value, dr007_reading.as_of, DataStatus.OK, detail, note)
 
 
@@ -275,7 +275,7 @@ def compute_s1_cap_gdp(snapshot: pd.DataFrame, gdp_df: pd.DataFrame) -> Reading:
             "gdp_rolling_4q_yi": round(gdp_yi, 1),
             "gdp_quarter_label": label,
         },
-        note="市值取当日快照，GDP 取最近四个季度滚动值，两者时点不完全同步。",
+        note="分子当日市值、分母最近四季 GDP，时点不同步；看长期位置，不作精确估值或短期择时。",
     )
 
 

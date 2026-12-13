@@ -99,6 +99,36 @@ class DatabaseSchemaMigration(Base):
     applied_at = Column(DateTime, default=datetime.now, nullable=False, index=True)
 
 
+# U1（简报 1-2）：日线复权口径登记表。只收录复权参数已在代码中核实过的源；
+# 可配置或未核实的源（Tushare/Pytdx/Futu/Miaoxiang/TickFlow/TickPlus）
+# 不入表、写 NULL（未知）——宁可留空，不猜测。
+# - qfq：akshare ``adjust="qfq"``、baostock ``adjustflag="2"``、efinance ``fqt=1``、
+#   tencent ``qfq``、hithink_duckdb ``forward``、hithink_finance ``adjust="forward"``、
+#   longbridge 日线 ``AdjustType.ForwardAdjust``（_fetch_daily_history，勿与
+#   量比路径的 NoAdjust 混淆）
+# - auto_adjust：yfinance ``auto_adjust=True``（含分红再投，语义不等同境内 qfq）
+_STOCK_DAILY_ADJUST_MODE_BY_SOURCE = {
+    "AkshareFetcher": "qfq",
+    "BaostockFetcher": "qfq",
+    "EfinanceFetcher": "qfq",
+    "TencentFetcher": "qfq",
+    "HithinkDuckDbFetcher": "qfq",
+    "HithinkFinanceFetcher": "qfq",
+    # Longbridge 日线走 AdjustType.ForwardAdjust（longbridge_fetcher.py:892，
+    # _fetch_day_candlesticks_by_date）；:712 的 NoAdjust 只用于量比 6 根 bar，
+    # 不进 stock_daily，勿据其判定日线口径。
+    "LongbridgeFetcher": "qfq",
+    # TickFlow / TickPlus 默认 none 但可用 TICKFLOW_KLINE_ADJUST 等改配，
+    # 因此不写死映射：交给调用方显式传入，未知即 NULL。
+    "YfinanceFetcher": "auto_adjust",
+}
+
+# 落库时 pct_chg 与「库内昨收差分」的允许偏差（百分点）。
+# 超过即认为抓取侧给的涨跌幅与真实收盘序列不自洽（跨源拼接、中间 bar 缺失、
+# 首行 fillna 等），改用差分值覆盖。0.5pp 足以吸收复权尾差，同时能抓住符号错误。
+_PCT_CHG_TOLERANCE_PP = 0.5
+
+
 class StockDaily(Base):
     """
     股票日线数据模型
@@ -136,6 +166,9 @@ class StockDaily(Base):
     
     # 数据来源
     data_source = Column(String(50))  # 记录数据来源（如 AkshareFetcher）
+    # 复权口径：qfq / hfq / none / auto_adjust；NULL = 未知（源参数未核实或历史行）。
+    # 取值来源见 _STOCK_DAILY_ADJUST_MODE_BY_SOURCE。
+    adjust_mode = Column(String(20), nullable=True)
 
     # canonical_id：Phase 1 前缀格式的稳定分析目标键（如 sh000300 / sh600519 / AAPL）。
     # Expand-Contract PR2：仅加列 + 双写，读路径仍用 ``code`` 列；PR3/PR4 再切读路径。
@@ -175,6 +208,7 @@ class StockDaily(Base):
             'ma20': self.ma20,
             'volume_ratio': self.volume_ratio,
             'data_source': self.data_source,
+            'adjust_mode': self.adjust_mode,
             'canonical_id': self.canonical_id,
         }
 
@@ -1455,6 +1489,7 @@ class DatabaseManager(metaclass=_DatabaseManagerMeta):
             self._ensure_llm_usage_telemetry_columns()
             self._ensure_decision_signal_profile_schema()
             self._ensure_stock_daily_canonical_id()
+            self._ensure_stock_daily_adjust_mode()
             self._ensure_intelligence_item_scope_values()
             self._ensure_schema_migration_record()
             self._ensure_intelligence_items_unique_index()
@@ -1780,6 +1815,50 @@ class DatabaseManager(metaclass=_DatabaseManagerMeta):
             stats["invalid_profile_count"],
             stats["skipped_existing_profile_count"],
         )
+
+    def _ensure_stock_daily_adjust_mode(self) -> None:
+        """Self-healing migration: add the ``adjust_mode`` column (nullable).
+
+        ``adjust_mode`` records whether each daily bar is 前复权 / 后复权 /
+        不复权, so cross-source rows written with different adjustment modes
+        stay identifiable after the fact. SQLite cannot add NOT NULL columns
+        via ALTER TABLE, so the column is nullable and existing rows stay NULL
+        (unknown) rather than being guessed.
+        """
+
+        if not self._is_sqlite_engine:
+            return
+        inspector = inspect(self._engine)
+        if not inspector.has_table(StockDaily.__tablename__):
+            return
+
+        try:
+            existing = {
+                column["name"]
+                for column in inspector.get_columns(StockDaily.__tablename__)
+            }
+        except Exception as exc:
+            logger.error(
+                "[StockDaily] failed to inspect adjust_mode column; "
+                "adjust_mode migration cannot continue safely: %s",
+                exc,
+            )
+            return
+
+        if "adjust_mode" in existing:
+            return
+
+        try:
+            with self._engine.begin() as conn:
+                conn.execute(
+                    text(
+                        f"ALTER TABLE {StockDaily.__tablename__} "
+                        "ADD COLUMN adjust_mode VARCHAR(20)"
+                    )
+                )
+            logger.info("[StockDaily] 已新增 adjust_mode 列")
+        except Exception as exc:
+            logger.error("[StockDaily] adjust_mode 列新增失败: %s", exc)
 
     def _ensure_stock_daily_canonical_id(self) -> None:
         """Self-healing migration: add + backfill the ``canonical_id`` column.
@@ -3462,6 +3541,46 @@ class DatabaseManager(metaclass=_DatabaseManagerMeta):
             
             return list(results)
     
+    def _recalculate_pct_chg_from_prev_close(
+        self,
+        session: "Session",
+        code: str,
+        row_date: date,
+        close: Optional[float],
+    ) -> Optional[float]:
+        """缺失 pct_chg 的自愈回算（简报 1-1：600519 2026-10-08 实算 −0.22% 却记 0.0）。
+
+        抓取窗口首行没有“昨收”，fetcher 只能给 None。落库前优先用本库中该 code
+        最近一个有效收盘回算真实涨跌幅。
+
+        返回 ``None`` 表示**无法回算**（无更早收盘 / 收盘非法 / 异常），由调用方
+        决定保留原值还是落 NULL —— 不再用 0.0 冒充「平盘」。
+        """
+        if close is None:
+            return None
+        try:
+            prev_close = session.execute(
+                select(StockDaily.close)
+                .where(
+                    and_(
+                        StockDaily.code == code,
+                        StockDaily.date < row_date,
+                        StockDaily.close.isnot(None),
+                    )
+                )
+                .order_by(StockDaily.date.desc())
+                .limit(1)
+            ).scalar()
+            if prev_close is None or float(prev_close) <= 0:
+                return None
+            return (float(close) - float(prev_close)) / float(prev_close) * 100
+        except Exception as exc:
+            logger.warning(
+                "pct_chg 回算失败（code=%s date=%s）：%s — 保留原值",
+                code, row_date, exc,
+            )
+            return None
+
     def save_daily_data(
         self, 
         df: pd.DataFrame, 
@@ -3517,6 +3636,7 @@ class DatabaseManager(metaclass=_DatabaseManagerMeta):
                 canonical_id = None
 
         now = datetime.now()
+        adjust_mode = _STOCK_DAILY_ADJUST_MODE_BY_SOURCE.get(data_source)
         records_by_date: Dict[date, Dict[str, Any]] = {}
         for row in df.to_dict(orient='records'):
             row_date = self._normalize_daily_date(row.get('date'))
@@ -3529,12 +3649,15 @@ class DatabaseManager(metaclass=_DatabaseManagerMeta):
                 'close': self._normalize_sql_value(row.get('close')),
                 'volume': self._normalize_sql_value(row.get('volume')),
                 'amount': self._normalize_sql_value(row.get('amount')),
+                # pct_chg=None：留给 _write 内的库内昨收回算（见
+                # _recalculate_pct_chg_from_prev_close），此处不捏造 0.0。
                 'pct_chg': self._normalize_sql_value(row.get('pct_chg')),
                 'ma5': self._normalize_sql_value(row.get('ma5')),
                 'ma10': self._normalize_sql_value(row.get('ma10')),
                 'ma20': self._normalize_sql_value(row.get('ma20')),
                 'volume_ratio': self._normalize_sql_value(row.get('volume_ratio')),
                 'data_source': data_source,
+                'adjust_mode': adjust_mode,
                 'canonical_id': canonical_id,
                 'created_at': now,
                 'updated_at': now,
@@ -3547,9 +3670,60 @@ class DatabaseManager(metaclass=_DatabaseManagerMeta):
         batch_dates = list(records_by_date.keys())
 
         def _write(session: Session) -> int:
+            # 1-1 残余修复（v3）：pct_chg 的唯一正确来源是「同一 close 序列的前后差分」。
+            # 抓取侧给的值在跨源拼接、中间 bar 缺失、首行 fillna 等场景下会与实际
+            # 序列不自洽（甚至符号相反），因此这里链式重算：
+            #   1. 以批内最早日期之前、库内最近一条 close 作为种子；
+            #   2. 按日期升序逐行差分，批内前一行即为下一行的昨收；
+            #   3. 与抓取值偏差超过 _PCT_CHG_TOLERANCE_PP 才覆盖，避免无谓改写；
+            #   4. 无昨收时保留抓取值；抓取值也缺失则落 NULL（不再用 0.0 冒充平盘）。
+            ordered = sorted(records, key=lambda r: r['date'])
+            prev_close: Optional[float] = None
+            if ordered:
+                try:
+                    seed = session.execute(
+                        select(StockDaily.close)
+                        .where(
+                            and_(
+                                StockDaily.code == code,
+                                StockDaily.date < ordered[0]['date'],
+                                StockDaily.close.isnot(None),
+                            )
+                        )
+                        .order_by(StockDaily.date.desc())
+                        .limit(1)
+                    ).scalar()
+                    if seed is not None and float(seed) > 0:
+                        prev_close = float(seed)
+                except Exception as exc:
+                    logger.warning(
+                        "pct_chg 昨收种子查询失败（code=%s）：%s", code, exc
+                    )
+
+            rewritten = 0
+            for record in ordered:
+                close = record['close']
+                ref: Optional[float] = None
+                if close is not None and prev_close is not None and prev_close > 0:
+                    ref = (float(close) - prev_close) / prev_close * 100
+                current = record['pct_chg']
+                if ref is not None:
+                    if current is None or abs(float(current) - ref) > _PCT_CHG_TOLERANCE_PP:
+                        record['pct_chg'] = ref
+                        rewritten += 1
+                # ref is None (no prior close available): keep the fetched value,
+                # which may legitimately stay None.
+                if close is not None:
+                    prev_close = float(close)
+            if rewritten:
+                logger.info(
+                    "[StockDaily] pct_chg 按库内昨收修正 %s 条（code=%s）",
+                    rewritten,
+                    code,
+                )
             if self._is_sqlite_engine:
                 # SQLite has a per-statement bind-parameter limit (commonly 999).
-                # Each record has ~17 columns, so chunk upserts to stay within bounds.
+                # Each record has ~18 columns, so chunk upserts to stay within bounds.
                 _SQLITE_CHUNK = 50
                 # `_run_write_transaction()` opens SQLite writes with
                 # `BEGIN IMMEDIATE`, so existence checks and upsert execute
@@ -3593,6 +3767,7 @@ class DatabaseManager(metaclass=_DatabaseManagerMeta):
                                 'ma20': excluded.ma20,
                                 'volume_ratio': excluded.volume_ratio,
                                 'data_source': excluded.data_source,
+                                'adjust_mode': excluded.adjust_mode,
                                 # D1 degrade: never overwrite a previously
                                 # backfilled non-NULL canonical_id with NULL.
                                 'canonical_id': func.coalesce(
@@ -3635,6 +3810,7 @@ class DatabaseManager(metaclass=_DatabaseManagerMeta):
                     existing.ma20 = record['ma20']
                     existing.volume_ratio = record['volume_ratio']
                     existing.data_source = record['data_source']
+                    existing.adjust_mode = record['adjust_mode']
                     if record['canonical_id'] is not None:
                         existing.canonical_id = record['canonical_id']
                     existing.updated_at = record['updated_at']

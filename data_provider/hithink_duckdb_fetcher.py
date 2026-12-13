@@ -115,7 +115,10 @@ class HithinkDuckDbFetcher(BaseFetcher):
             if column in df.columns:
                 df[column] = pd.to_numeric(df[column], errors="coerce")
         df = df.dropna(subset=["close"])
-        df["pct_chg"] = df["close"].pct_change() * 100
+        pct = df["close"].pct_change() * 100
+        # 保留首行 NaN（无昨收），交由落库层按库内昨收重算，不用 0.0 冒充平盘。
+        pct = pct.replace([float("inf"), float("-inf")], float("nan"))
+        df["pct_chg"] = pct
         return df[["date", "open", "high", "low", "close", "volume", "amount", "pct_chg"]]
 
 

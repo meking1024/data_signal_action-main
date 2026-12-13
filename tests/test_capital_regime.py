@@ -343,3 +343,19 @@ def test_breadth_degrades_to_descriptive_without_phase(monkeypatch):
     assert degraded["V1"].detail["phase_status"] == "unavailable"
     assert degraded["V1"].detail["market_phase"] is None
     assert "不参与跨相位比较" in degraded["V1"].note
+
+
+def test_every_metric_carries_a_caliber_note():
+    """Each metric must state its caveat; readers see it before the number."""
+
+    missing = [spec.id for spec in METRIC_SPECS if not spec.note]
+    assert missing == []
+
+
+def test_breadth_metrics_share_one_source_family():
+    """V1-V3 read the same snapshot, so they are one evidence family, not three."""
+
+    from src.services.capital_regime.registry import spec_by_id_or_none
+
+    families = {spec_by_id_or_none(mid).source_family for mid in ("V1", "V2", "V3")}
+    assert len(families) == 1

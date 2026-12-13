@@ -42,7 +42,7 @@ METRIC_SPECS: tuple[MetricSpec, ...] = (
         source="ak.stock_index_pe_lg(symbol='沪深300')",
         evidence="B", source_family="cn_index_valuation",
         design_status=ImplementationStatus.IMPLEMENTED,
-        note="数据源仅提供约一年日频序列，5 年窗口需本地历史归档补齐；返回 window_days 说明实际窗口。",
+        note="源仅约一年日频，5 年主窗口不可得；先看 window_days 确认实际窗口，再读分位。",
     ),
     MetricSpec(
         id="E2", layer=Layer.ENV, name="中国 10Y 国债收益率", is_derived=False,
@@ -71,7 +71,7 @@ METRIC_SPECS: tuple[MetricSpec, ...] = (
         source="ak.repo_rate_hist()['FDR007']", evidence="A",
         source_family="cn_interbank",
         design_status=ImplementationStatus.IMPLEMENTED,
-        note="FDR007 为存款类机构 7 天回购利率，不是 FR007。",
+        note="取 FDR007（存款类机构 7 天回购），不是 FR007，两者不可混用。",
     ),
     MetricSpec(
         id="E6", layer=Layer.ENV, name="DR007 减政策利率", is_derived=True,
@@ -79,7 +79,7 @@ METRIC_SPECS: tuple[MetricSpec, ...] = (
         source="派生 + 政策利率分段配置", evidence="B",
         source_family="cn_interbank",
         design_status=ImplementationStatus.IMPLEMENTED,
-        note="2026-11-02 起锚由 7 天逆回购切换为隔夜逆回购，两段不拼接。",
+        note="看 anchor_type：2026-11-02 起锚由 7 天改为隔夜，断点两侧不可直接比较，也不可合并回测。",
     ),
     MetricSpec(
         id="E7", layer=Layer.ENV, name="1Y 同业存单利率", is_derived=False,
@@ -102,7 +102,7 @@ METRIC_SPECS: tuple[MetricSpec, ...] = (
         source="新浪 hq.sinajs.cn fx_susdcnh（需 Referer）", evidence="A",
         source_family="cnh_spot",
         design_status=ImplementationStatus.IMPLEMENTED,
-        note="仅回答能否当场取数；历史序列可行性归 T9。",
+        note="实时快照，尚无历史序列；只回答能否当场取数，序列可行性归 T9。",
     ),
     MetricSpec(
         id="E10", layer=Layer.ENV, name="CNH HIBOR（隔夜）", is_derived=False,
@@ -110,7 +110,7 @@ METRIC_SPECS: tuple[MetricSpec, ...] = (
         source="ak.rate_interbank(香港银行同业拆借市场/Hibor人民币/隔夜)",
         evidence="A", source_family="hk_hibor",
         design_status=ImplementationStatus.IMPLEMENTED,
-        note="接口约 40 秒返回，模块内按日缓存。",
+        note="香港离岸人民币隔夜利率；单日尖峰不可直接归因于央行干预。接口约 40 秒，按日缓存。",
     ),
     # ---------------- structure layer ----------------
     MetricSpec(
@@ -119,7 +119,7 @@ METRIC_SPECS: tuple[MetricSpec, ...] = (
         source="全市场快照 total_mv 汇总 + ak.macro_china_gdp", evidence="B",
         source_family="cn_market_cap",
         design_status=ImplementationStatus.IMPLEMENTED,
-        note="GDP 取最近四个季度绝对值之和。",
+        note="分子当日市值、分母最近四季 GDP，时点不同步；看长期位置，不作精确估值或短期择时。",
     ),
     MetricSpec(
         id="S2", layer=Layer.STRUCT, name="全市场等权 PE 分位", is_derived=False,
@@ -141,7 +141,7 @@ METRIC_SPECS: tuple[MetricSpec, ...] = (
         unit="股/%", formula="前十大股东持股数量环比变化",
         source="季报，需自建", evidence="C", source_family="sovereign_fund",
         design_status=ImplementationStatus.NOT_IMPLEMENTED,
-        note="需抓取并解析季报十大股东明细，尚无现成数据接口。",
+        note="季报十大股东有披露滞后；市值变化不等于持股数量变化。当前无现成接口。",
     ),
     MetricSpec(
         id="S5", layer=Layer.STRUCT, name="IF 年化基差率", is_derived=True,
@@ -149,7 +149,7 @@ METRIC_SPECS: tuple[MetricSpec, ...] = (
         source="ak.futures_main_sina", evidence="B",
         source_family="if_basis",
         design_status=ImplementationStatus.PENDING_DESIGN,
-        note="现货口径（原始点位或含分红调整）、换月规则、分红修正待 T10。",
+        note="现货口径、换月规则、分红修正待 T10；当前无读数，勿以指标名称代替实际值。",
     ),
     MetricSpec(
         id="S6", layer=Layer.STRUCT, name="宽基 ETF 份额变化率", is_derived=True,
@@ -165,7 +165,7 @@ METRIC_SPECS: tuple[MetricSpec, ...] = (
         source="ak.stock_hk_index_daily_sina(symbol='HSI')", evidence="B",
         source_family="hsi_trend",
         design_status=ImplementationStatus.IMPLEMENTED,
-        note="只输出均线位置与高低分位，不产出趋势档位。",
+        note="外部风险偏好的验证项；与 A 股领先关系不固定，不作单独预测信号。",
     ),
     # ---------------- volatility layer ----------------
     MetricSpec(
@@ -173,6 +173,7 @@ METRIC_SPECS: tuple[MetricSpec, ...] = (
         unit="%", formula="上涨家数 / 全部交易家数 * 100（剔停牌）",
         source="全市场快照", evidence="B", source_family="cn_breadth_amount",
         design_status=ImplementationStatus.IMPLEMENTED,
+        note="不计个股权重与涨幅大小；广度不等于涨跌幅。",
     ),
     MetricSpec(
         id="V2", layer=Layer.VOL, name="额价差", is_derived=True,
@@ -180,13 +181,14 @@ METRIC_SPECS: tuple[MetricSpec, ...] = (
         formula="(上涨成交额/总成交额 - 上涨家数/交易家数) * 100",
         source="全市场快照", evidence="B", source_family="cn_breadth_amount",
         design_status=ImplementationStatus.IMPLEMENTED,
+        note="与 V3 共用涨跌家数和成交额输入，同属一个证据族，不可当两份独立证据。",
     ),
     MetricSpec(
         id="V3", layer=Layer.VOL, name="TRIN", is_derived=True,
         unit="无量纲", formula="(上涨家数/下跌家数) / (上涨额/下跌额)",
         source="全市场快照", evidence="B", source_family="cn_breadth_amount",
         design_status=ImplementationStatus.IMPLEMENTED,
-        note="三类除零场景返回 not_applicable。",
+        note="描述成交结构，不是方向保证；单侧为零时归为 not_applicable。",
     ),
     MetricSpec(
         id="V4", layer=Layer.VOL, name="量比", is_derived=True,
@@ -194,7 +196,7 @@ METRIC_SPECS: tuple[MetricSpec, ...] = (
         source="全市场快照 + 历史成交额", evidence="B",
         source_family="cn_turnover_ratio",
         design_status=ImplementationStatus.PENDING_DESIGN,
-        note="N 未定（T2），本期不出数。",
+        note="N 未定（T2），本期不出数；勿以名称代替实际读数。",
     ),
     MetricSpec(
         id="V5", layer=Layer.VOL, name="期权 PCR", is_derived=False,

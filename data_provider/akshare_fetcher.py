@@ -708,8 +708,11 @@ class AkshareFetcher(BaseFetcher):
 
                 # 计算涨跌幅（新浪接口可能不返回）
                 if '收盘' in df.columns:
-                    df['涨跌幅'] = df['收盘'].pct_change() * 100
-                    df['涨跌幅'] = df['涨跌幅'].fillna(0)
+                    pct = df['收盘'].pct_change() * 100
+                    # 保留首行 NaN（无昨收），交由落库层按库内昨收重算；
+                    # 不再用 0.0 冒充「平盘」——那会把缺失伪装成真实涨跌幅。
+                    pct = pct.replace([float('inf'), float('-inf')], float('nan'))
+                    df['涨跌幅'] = pct
 
                 return df
             return pd.DataFrame()
@@ -754,8 +757,11 @@ class AkshareFetcher(BaseFetcher):
                 if 'pct_chg' in df.columns:
                     df = df.rename(columns={'pct_chg': '涨跌幅'})
                 elif '收盘' in df.columns:
-                    df['涨跌幅'] = df['收盘'].pct_change() * 100
-                    df['涨跌幅'] = df['涨跌幅'].fillna(0)
+                    pct = df['收盘'].pct_change() * 100
+                    # 保留首行 NaN（无昨收），交由落库层按库内昨收重算；
+                    # 不再用 0.0 冒充「平盘」——那会把缺失伪装成真实涨跌幅。
+                    pct = pct.replace([float('inf'), float('-inf')], float('nan'))
+                    df['涨跌幅'] = pct
 
                 return df
             return pd.DataFrame()
@@ -895,8 +901,11 @@ class AkshareFetcher(BaseFetcher):
                 
                 # 计算涨跌幅（美股接口不直接返回）
                 if '收盘' in df.columns:
-                    df['涨跌幅'] = df['收盘'].pct_change() * 100
-                    df['涨跌幅'] = df['涨跌幅'].fillna(0)
+                    pct = df['收盘'].pct_change() * 100
+                    # 保留首行 NaN（无昨收），交由落库层按库内昨收重算；
+                    # 不再用 0.0 冒充「平盘」——那会把缺失伪装成真实涨跌幅。
+                    pct = pct.replace([float('inf'), float('-inf')], float('nan'))
+                    df['涨跌幅'] = pct
                 
                 # 估算成交额（美股接口不返回）
                 if '成交量' in df.columns and '收盘' in df.columns:

@@ -122,6 +122,27 @@ class TestNormalizeData(unittest.TestCase):
         self.assertEqual(list(result.columns), ['date', 'open', 'high', 'low', 'close', 'volume', 'amount', 'pct_chg'])
         self.assertAlmostEqual(float(result.iloc[1]['pct_chg']), 0.2689, places=3)
 
+    def test_normalize_sorts_newest_first_payload(self):
+        """API 若按“最新在前”返回，必须先按日期升序再算 pct_chg，否则逐行错位（603799 符号错误证据）。"""
+        fetcher = HithinkFinanceFetcher(api_key='test-key')
+        raw = pd.DataFrame(
+            {
+                'date': ['2026-11-15', '2026-11-14'],  # 最新在前
+                'open': [1460.0, 1440.0],
+                'high': [1510.0, 1460.0],
+                'low': [1455.0, 1435.0],
+                'close': [1500.0, 1453.9],
+                'volume': [130.0, 100.0],
+                'amount': [195000.0, 145000.0],
+            }
+        )
+        result = fetcher._normalize_data(raw, '600519')
+        self.assertEqual(str(result.iloc[0]['date']), '2026-11-14')
+        self.assertEqual(str(result.iloc[1]['date']), '2026-11-15')
+        self.assertAlmostEqual(float(result.iloc[0]['pct_chg']), 0.0, places=6)
+        self.assertAlmostEqual(float(result.iloc[1]['pct_chg']), 3.1708, places=3)
+        self.assertFalse(result['pct_chg'].isna().any())
+
 
 class TestFetcherRegistration(unittest.TestCase):
     def _manager_fetchers(self):

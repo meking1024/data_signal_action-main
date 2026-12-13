@@ -181,5 +181,10 @@ class HithinkFinanceFetcher(BaseFetcher):
                 df[column] = pd.to_numeric(df[column], errors="coerce")
 
         df = df.dropna(subset=["close"])
-        df["pct_chg"] = df["close"].pct_change() * 100
+        # 接口返回顺序不保证升序；不先排序，pct_change 会整列错位到
+        # “下一行”的昨收（603799 2026-12-09 符号错误证据）。
+        df = df.sort_values("date", kind="stable").reset_index(drop=True)
+        pct = df["close"].pct_change() * 100
+        pct = pct.fillna(0).replace([float('inf'), float('-inf')], 0.0)
+        df["pct_chg"] = pct
         return df[["date", "open", "high", "low", "close", "volume", "amount", "pct_chg"]]

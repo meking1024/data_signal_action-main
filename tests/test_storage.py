@@ -2390,5 +2390,101 @@ class TestStorage(unittest.TestCase):
             Config.reset_instance()
             self._cleanup_temp_dir(db_dir)
 
+    def test_save_daily_data_records_adjust_mode(self):
+        """1-2: adjust_mode 由 data_source 解析写入；未验证口径的源保持 NULL，不猜测。"""
+        DatabaseManager.reset_instance()
+        db_dir, db_path = self._make_temp_db_path()
+        db = DatabaseManager(db_url=f"sqlite:///{db_path}")
+        try:
+            df = pd.DataFrame(
+                [
+                    {
+                        'date': date(2026, 4, 1),
+                        'open': 10, 'high': 11, 'low': 9, 'close': 10.5,
+                        'volume': 100, 'amount': 1050, 'pct_chg': 1.2,
+                    }
+                ]
+            )
+            db.save_daily_data(df, code="600519", data_source="AkshareFetcher")
+            db.save_daily_data(df, code="601318", data_source="TushareFetcher")
+            with db.get_session() as session:
+                row = session.execute(
+                    select(StockDaily).where(StockDaily.code == "600519")
+                ).scalar_one()
+                unknown = session.execute(
+                    select(StockDaily).where(StockDaily.code == "601318")
+                ).scalar_one()
+            self.assertEqual(row.adjust_mode, "qfq")
+            self.assertIsNone(unknown.adjust_mode)
+
+            # Upsert：未知口径源覆盖后必须把标签重置为 NULL（沿用旧标签会掩盖混用）。
+            db.save_daily_data(df, code="600519", data_source="TushareFetcher")
+            with db.get_session() as session:
+                row = session.execute(
+                    select(StockDaily).where(StockDaily.code == "600519")
+                ).scalar_one()
+            self.assertIsNone(row.adjust_mode)
+
+            # Upsert：已知源重新写入，标签恢复；yfinance 口径独立于 qfq。
+            db.save_daily_data(df, code="600519", data_source="YfinanceFetcher")
+            with db.get_session() as session:
+                row = session.execute(
+                    select(StockDaily).where(StockDaily.code == "600519")
+                ).scalar_one()
+            self.assertEqual(row.adjust_mode, "auto_adjust")
+        finally:
+            DatabaseManager.reset_instance()
+            self._cleanup_temp_dir(db_dir)
+
+    def test_save_daily_data_backfills_missing_pct_chg_from_prev_close(self):
+        """1-1 残余：窗口首行缺 pct_chg 时用库内昨收回算，不再捏造 0.0（600519 2026-10-08 证据）。"""
+        DatabaseManager.reset_instance()
+        db_dir, db_path = self._make_temp_db_path()
+        db = DatabaseManager(db_url=f"sqlite:///{db_path}")
+        try:
+            first = pd.DataFrame(
+                [{'date': date(2026, 4, 1), 'open': 10, 'high': 11, 'low': 9,
+                  'close': 10.0, 'volume': 100, 'amount': 1000, 'pct_chg': 0.5}]
+            )
+            db.save_daily_data(first, code="600519", data_source="AkshareFetcher")
+
+            second = pd.DataFrame(
+                [{'date': date(2026, 4, 2), 'open': 10, 'high': 12, 'low': 10,
+                  'close': 11.0, 'volume': 100, 'amount': 1100, 'pct_chg': None}]
+            )
+            db.save_daily_data(second, code="600519", data_source="AkshareFetcher")
+
+            with db.get_session() as session:
+                backfilled = session.execute(
+                    select(StockDaily).where(
+                        and_(StockDaily.code == "600519", StockDaily.date == date(2026, 4, 2))
+                    )
+                ).scalar_one()
+                untouched = session.execute(
+                    select(StockDaily).where(
+                        and_(StockDaily.code == "600519", StockDaily.date == date(2026, 4, 1))
+                    )
+                ).scalar_one()
+            self.assertAlmostEqual(backfilled.pct_chg, 10.0, places=4)
+            # 显式值不被回算覆盖；历史行不被第二次保存改写。
+            self.assertAlmostEqual(untouched.pct_chg, 0.5, places=4)
+
+            # 库内无更早收盘、抓取侧也没给值时，落 NULL（未知）而不是 0.0。
+            # 0.0 语义上等于「平盘」，会把缺失伪装成真实涨跌幅；消费方
+            # （src/services/stock_service.py、share_image）已按 None 处理。
+            orphan = pd.DataFrame(
+                [{'date': date(2026, 5, 6), 'open': 9, 'high': 9, 'low': 9,
+                  'close': 9.0, 'volume': 1, 'amount': 9, 'pct_chg': None}]
+            )
+            db.save_daily_data(orphan, code="000001", data_source="AkshareFetcher")
+            with db.get_session() as session:
+                orphan_row = session.execute(
+                    select(StockDaily).where(StockDaily.code == "000001")
+                ).scalar_one()
+            self.assertIsNone(orphan_row.pct_chg)
+        finally:
+            DatabaseManager.reset_instance()
+            self._cleanup_temp_dir(db_dir)
+
 if __name__ == '__main__':
     unittest.main()

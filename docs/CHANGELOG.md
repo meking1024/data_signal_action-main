@@ -9,6 +9,13 @@ and this project adheres to [Semantic Versioning](https://semver.org/).
 
 ## [Unreleased]
 
+- [修复] 第 1 批 1-1/1-2 口径收尾：`HithinkFinanceFetcher._normalize_data` 先按日期升序再计算 pct_chg，并做 inf guard（此前未排序：接口倒序返回时整列错位）；`pct_chg` 改为 `save_daily_data` **落库时链式重算**——取批内最早日期之前库内最近 `close` 作种子，按日期升序逐行差分，与抓取值偏差超 0.5pp 才覆盖，无昨收且无抓取值时落 NULL 而非 0.0（0.0 语义即平盘，会把缺失伪装成真实涨跌幅；603799 2026-12-09 曾记 −1.76 而 close 差分实为 +1.889，600519 2026-10-08 曾记 0.0）；akshare 新浪/腾讯与 hithink_duckdb 取数侧取消 `fillna(0)`，保留首行 NaN 交落库层处理。`adjust_mode` 新增 `_STOCK_DAILY_ADJUST_MODE_BY_SOURCE` 登记表（仅收代码已核实口径的源，未核实源写 NULL 不猜测），insert/upsert/`to_dict` 全链路写入；Longbridge 日线归 `qfq`（`longbridge_fetcher.py:892` 的 `AdjustType.ForwardAdjust`，`：712` 的 `NoAdjust` 只服务量比 6 根 bar，勿据此判定日线口径）。库内 4078 行复核：`pct_chg` 超容差不一致 0，NULL 6 行（均为各序列首行）。
+- [测试] 新增 `tests/test_stock_daily_pct_chg_repair.py`（5 例）：首行无昨收落 NULL、符号相反被差分覆盖、跨批次用库内前收回算、容差内不改写、`adjust_mode` 随来源且 Longbridge 为 qfq。
+- [修复] 补 `stock_daily.adjust_mode` 的自愈式迁移：`StockDaily` 新增该列后 SQLite 存量库并不会自动加列，导致所有读取日线的查询报 `no such column: stock_daily.adjust_mode`（2026-12-12 19:09 起 50 条回测全部 `error`）。新增 `_ensure_stock_daily_adjust_mode()`，启动时按 `canonical_id` 同款模式 `ALTER TABLE ... ADD COLUMN`（可空，存量行为 NULL 表示未知，不做猜测）；重启后 600519 强制回测 27 条 `errors=0`，相关测试 94 passed。
+
+- [修复] 第 1 批数据源与口径修复（v2 简报）中的仍有效部分：搜索诊断留痕已有日志（provider/分类/返回数/丢弃原因）；源不可用时 `is_available` 检查记录错误原因，便于排查回退链路。
+
+- [改进] 宏观资金环境：22 项指标 `note` 补齐口径提醒（实际窗口、锚类型断点、V2/V3 同证据族、单日尖峰不可归因、S1 时点不同步等），页面卡片与接口直接展示；文档「口径要点」按三层补全为逐项速查。
 - [chore] 本地项目目录改名 `daily_stock_analysis-main` → `data_signal_action-main`（DSA = Data · Signal · Action）：同步修正 launchd 回测任务 plist 的可执行脚本、工作目录与日志输出路径，brain 内三处绝对路径一并更新；README/docs 中的 `ZhuLinsen/daily_stock_analysis` 为上游仓库地址，未改动。
 - [修复] 宏观资金环境：数据源失败时 `implementation_status` 改为沿用注册表判定（此前固定写 `implemented`，会让待设计/未接入指标污染状态计数与 `coverage_effective` 分母）；波动层新增 `detail.phase_status`，相位上下文缺失时读数降级为描述性记录并在 `note` 标注；新浪 CNH 报价解析抽为 `parse_sina_quote` 并用实测样本锁定字段布局。
 - [新功能] 新增「宏观资金环境 / Capital Regime」页面（`/capital-regime`，侧边栏「资金环境 / Funding」）：按环境层 / 结构层 / 波动层分区展示 22 项读数，支持按层筛选与刷新，缺口指标以「待设计 / 未接入」徽章显式标注；页面只做展示，不含档位、评分或仓位动作。
