@@ -2391,7 +2391,11 @@ class TestStorage(unittest.TestCase):
             self._cleanup_temp_dir(db_dir)
 
     def test_save_daily_data_records_adjust_mode(self):
-        """1-2: adjust_mode 由 data_source 解析写入；未验证口径的源保持 NULL，不猜测。"""
+        """1-2: adjust_mode 由 data_source 解析写入；未登记的源保持 NULL，不猜测。
+
+        注意区分两种"非前复权"：Tushare/Pytdx 已知只能给不复权价，登记 ``none``；
+        完全没登记过的来源才写 NULL——NULL 表示"来源未验证"，不等于"不复权"。
+        """
         DatabaseManager.reset_instance()
         db_dir, db_path = self._make_temp_db_path()
         db = DatabaseManager(db_url=f"sqlite:///{db_path}")
@@ -2407,18 +2411,25 @@ class TestStorage(unittest.TestCase):
             )
             db.save_daily_data(df, code="600519", data_source="AkshareFetcher")
             db.save_daily_data(df, code="601318", data_source="TushareFetcher")
+            db.save_daily_data(df, code="600000", data_source="UnregisteredFetcher")
             with db.get_session() as session:
                 row = session.execute(
                     select(StockDaily).where(StockDaily.code == "600519")
                 ).scalar_one()
-                unknown = session.execute(
+                no_adjust = session.execute(
                     select(StockDaily).where(StockDaily.code == "601318")
                 ).scalar_one()
+                unknown = session.execute(
+                    select(StockDaily).where(StockDaily.code == "600000")
+                ).scalar_one()
             self.assertEqual(row.adjust_mode, "qfq")
+            # 已知只能给不复权的源：如实登记 none
+            self.assertEqual(no_adjust.adjust_mode, "none")
+            # 完全未登记过的来源：保持 NULL，表示"口径未验证"
             self.assertIsNone(unknown.adjust_mode)
 
             # Upsert：未知口径源覆盖后必须把标签重置为 NULL（沿用旧标签会掩盖混用）。
-            db.save_daily_data(df, code="600519", data_source="TushareFetcher")
+            db.save_daily_data(df, code="600519", data_source="UnregisteredFetcher")
             with db.get_session() as session:
                 row = session.execute(
                     select(StockDaily).where(StockDaily.code == "600519")

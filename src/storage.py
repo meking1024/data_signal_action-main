@@ -99,9 +99,9 @@ class DatabaseSchemaMigration(Base):
     applied_at = Column(DateTime, default=datetime.now, nullable=False, index=True)
 
 
-# U1（简报 1-2）：日线复权口径登记表。只收录复权参数已在代码中核实过的源；
-# 可配置或未核实的源（Tushare/Pytdx/Futu/Miaoxiang/TickFlow/TickPlus）
-# 不入表、写 NULL（未知）——宁可留空，不猜测。
+# U1（简报 1-2）：日线复权口径登记表，入库目标口径统一为前复权（qfq）。
+# 只收录复权参数已在代码中核实过的源；未核实的源（Miaoxiang）不入表、
+# 写 NULL（未知）——宁可留空，不猜测。
 # - qfq：akshare ``adjust="qfq"``、baostock ``adjustflag="2"``、efinance ``fqt=1``、
 #   tencent ``qfq``、hithink_duckdb ``forward``、hithink_finance ``adjust="forward"``、
 #   longbridge 日线 ``AdjustType.ForwardAdjust``（_fetch_daily_history，勿与
@@ -118,8 +118,19 @@ _STOCK_DAILY_ADJUST_MODE_BY_SOURCE = {
     # _fetch_day_candlesticks_by_date）；:712 的 NoAdjust 只用于量比 6 根 bar，
     # 不进 stock_daily，勿据其判定日线口径。
     "LongbridgeFetcher": "qfq",
-    # TickFlow / TickPlus 默认 none 但可用 TICKFLOW_KLINE_ADJUST 等改配，
-    # 因此不写死映射：交给调用方显式传入，未知即 NULL。
+    # 以下两源可配置复权，实际口径由 fetcher.resolved_daily_adjust_mode()
+    # 随数据传入（df.attrs），这里的 qfq 只是"未声明时的默认兜底"。
+    # 若把 TICKFLOW_KLINE_ADJUST / TickPlus 构造参数改成 none 或 backward，
+    # 落库会按真实口径登记 none / hfq，不会被这里覆盖。
+    "TickFlowFetcher": "qfq",
+    "TickPlusFetcher": "qfq",
+    # FutuFetcher 已在取数层固定 autype=AuType.QFQ（不可配置）。
+    "FutuFetcher": "qfq",
+    # 以下两源当前只能给不复权价格，未改造前如实登记 none，
+    # 便于事后识别混表；启用它们做日线源前需先改造成 qfq。
+    "TushareFetcher": "none",
+    "PytdxFetcher": "none",
+    # yfinance auto_adjust 含分红再投，语义不等于境内 qfq，单独标注。
     "YfinanceFetcher": "auto_adjust",
 }
 
@@ -754,6 +765,46 @@ class PortfolioFxRate(Base):
             'rate_date',
             name='uix_portfolio_fx_pair_date',
         ),
+    )
+
+
+class CapitalRegimeSnapshotRecord(Base):
+    """Persisted macro funding environment snapshot, one row per as_of date.
+
+    页面默认读这张表；只有显式刷新才重新抓上游并覆盖当日行。payload 存
+    完整的三层 JSON，读取时由端点按 layers 参数裁剪。
+    """
+
+    __tablename__ = 'capital_regime_snapshots'
+
+    id = Column(Integer, primary_key=True, autoincrement=True)
+    snapshot_date = Column(Date, nullable=False, index=True)
+    generated_at = Column(DateTime, nullable=False, index=True)
+    payload = Column(Text, nullable=False)
+    updated_at = Column(DateTime, default=datetime.now, onupdate=datetime.now)
+
+    __table_args__ = (
+        UniqueConstraint('snapshot_date', name='uix_capital_regime_snapshot_date'),
+    )
+
+
+class CapitalRegimeEtfShareRecord(Base):
+    """ETF 份额日频快照，一天一行。
+
+    S6 要和「上一个交易日」比，但交易所接口偶发返回空、且只给当日快照，
+    所以每天把取到的份额存下来：当天取数失败也能和库里最近一天比，并在
+    读数里标出跨期天数。
+    """
+
+    __tablename__ = 'capital_regime_etf_shares'
+
+    id = Column(Integer, primary_key=True, autoincrement=True)
+    share_date = Column(Date, nullable=False, index=True)
+    payload = Column(Text, nullable=False)
+    updated_at = Column(DateTime, default=datetime.now, onupdate=datetime.now)
+
+    __table_args__ = (
+        UniqueConstraint('share_date', name='uix_capital_regime_etf_share_date'),
     )
 
 
@@ -3636,7 +3687,22 @@ class DatabaseManager(metaclass=_DatabaseManagerMeta):
                 canonical_id = None
 
         now = datetime.now()
-        adjust_mode = _STOCK_DAILY_ADJUST_MODE_BY_SOURCE.get(data_source)
+        # 优先用取数层随数据带来的真实口径（df.attrs["adjust_mode"]），
+        # 只有拿不到时才退回「来源名 → 口径」映射。可配置复权的源
+        # （TickFlow / TickPlus）在配置为 none 时，来源名映射会把不复权
+        # 数据登记成 qfq，事后排查会被误导。
+        declared_adjust = None
+        try:
+            declared_adjust = df.attrs.get("adjust_mode")
+        except Exception:  # noqa: BLE001 - 非 DataFrame 或 attrs 缺失
+            declared_adjust = None
+        mapped_adjust = _STOCK_DAILY_ADJUST_MODE_BY_SOURCE.get(data_source)
+        if declared_adjust and mapped_adjust and declared_adjust != mapped_adjust:
+            logger.warning(
+                "[StockDaily] 复权口径不一致: source=%s 数据声明=%s 来源映射=%s，按数据声明登记",
+                data_source, declared_adjust, mapped_adjust,
+            )
+        adjust_mode = declared_adjust or mapped_adjust
         records_by_date: Dict[date, Dict[str, Any]] = {}
         for row in df.to_dict(orient='records'):
             row_date = self._normalize_daily_date(row.get('date'))
@@ -3668,6 +3734,15 @@ class DatabaseManager(metaclass=_DatabaseManagerMeta):
 
         records = list(records_by_date.values())
         batch_dates = list(records_by_date.keys())
+
+        # U4/U8：成交量（股）/ 金额（元）量级自检。只告警，不改数值、不阻断写入——
+        # 各源换算在源头完成，这里用 amount ≈ volume × close 兜底发现「换源差 100 倍」。
+        try:
+            from src.services.daily_unit_audit import warn_if_unit_suspect
+
+            warn_if_unit_suspect(records, code=code, data_source=data_source)
+        except Exception as exc:  # 诊断不能影响落库
+            logger.debug("日线单位自检跳过（code=%s）：%s", code, exc)
 
         def _write(session: Session) -> int:
             # 1-1 残余修复（v3）：pct_chg 的唯一正确来源是「同一 close 序列的前后差分」。

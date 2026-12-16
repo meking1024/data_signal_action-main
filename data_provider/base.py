@@ -364,6 +364,16 @@ class BaseFetcher(ABC):
     name: str = "BaseFetcher"
     priority: int = 99  # 优先级数字越小越优先
     allow_empty_daily_data: bool = False
+
+    def resolved_daily_adjust_mode(self) -> Optional[str]:
+        """本次日线实际采用的复权口径：``qfq`` / ``hfq`` / ``none``。
+
+        默认返回 ``None``，表示"口径由来源固定，落库侧按来源名登记"。
+        可配置复权的源（如 TickFlow、TickPlus）必须覆盖本方法，把**运行时**
+        真实口径传给存储层——否则库里的 ``adjust_mode`` 只是按来源猜的，
+        配置改成 ``none`` 时会登记成 ``qfq``，排查时被误导。
+        """
+        return None
     
     @abstractmethod
     def _fetch_raw_data(self, stock_code: str, start_date: str, end_date: str) -> pd.DataFrame:
@@ -536,6 +546,13 @@ class BaseFetcher(ABC):
                 f"[{self.name}] {stock_code} 获取成功: 范围={start_date} ~ {end_date}, "
                 f"rows={len(df)}, elapsed={elapsed:.2f}s"
             )
+            # 把运行时复权口径随数据带到落库层（可配置复权的源必须如实登记）
+            resolved_adjust = self.resolved_daily_adjust_mode()
+            if resolved_adjust:
+                try:
+                    df.attrs["adjust_mode"] = resolved_adjust
+                except Exception:  # noqa: BLE001 - attrs 不可写时退回来源映射
+                    pass
             return df
             
         except Exception as e:
@@ -649,7 +666,10 @@ class DataFetcherManager:
         "MiaoxiangFetcher": set(),
         "PytdxFetcher": {"cn"},
         "BaostockFetcher": {"cn"},
-        "YfinanceFetcher": {"cn", "hk", "us", "jp", "kr", "tw"},
+        # 日/韩/台不纳入日线覆盖（2026-12-13 决策 D2-C）：此前仅 yfinance 单源，
+        # 遇限流即全线无日线，且报告无法说明数据为何缺失。改为明确不支持，
+        # 需要时再接入经验证的可付费/合规源。
+        "YfinanceFetcher": {"cn", "hk", "us"},
         "LongbridgeFetcher": {"hk", "us"},
         "FutuFetcher": {"hk"},
         "FinnhubFetcher": {"us"},
@@ -1935,7 +1955,17 @@ class DataFetcherManager:
             self._fetchers = [
                 *([hithink_fetcher] if hithink_fetcher else []),
                 *([duckdb_fetcher] if duckdb_fetcher else []),
-                *([TickPlusFetcher(tickplus_key, getattr(config, "tickplus_priority", 0))] if tickplus_key else []),
+                *(
+                    [
+                        TickPlusFetcher(
+                            tickplus_key,
+                            getattr(config, "tickplus_priority", 0),
+                            kline_adjust="forward",
+                        )
+                    ]
+                    if tickplus_key
+                    else []
+                ),
                 efinance,
                 akshare,
                 pytdx,
@@ -2036,7 +2066,15 @@ class DataFetcherManager:
         total_fetchers = len(fetchers)
 
         if total_fetchers == 0:
-            market_label = "美股指数" if is_us_index else "美股" if is_us else "港股" if is_hk else "台股" if is_tw else "A股"
+            market_label = (
+                "美股指数" if is_us_index
+                else "美股" if is_us
+                else "港股" if is_hk
+                else "日股" if is_jp
+                else "韩股" if is_kr
+                else "台股" if is_tw
+                else "A股"
+            )
             error_summary = f"{market_label} {stock_code} 获取失败:\n暂无可用数据源"
             logger.error(f"[数据源终止] {stock_code} 获取失败: {error_summary}")
             raise DataFetchError(error_summary)

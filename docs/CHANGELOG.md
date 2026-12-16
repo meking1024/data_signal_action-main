@@ -9,6 +9,34 @@ and this project adheres to [Semantic Versioning](https://semver.org/).
 
 ## [Unreleased]
 
+- [新功能] V5 期权 PCR 接源：`fetch_option_daily_stats` 读上交所期权每日统计（`ak.option_daily_stats_sse`，约 0.5 秒，含每只 ETF 标的的认购/认沽成交量与未平仓合约数），`compute_v5_option_pcr` 取沪市 50/300/500ETF 三只标的**合计认沽成交量 ÷ 合计认购成交量**作为主读数（成交口径单一，持仓 PCR 只放 detail 作参考）。2026-12-16 实测 0.706（认购 1,735,024 张 / 认沽 1,225,123 张；分标的 510050 0.634、510300 0.586、510500 0.795，持仓 PCR 0.744）。非交易日或盘前刷新会按交易日历回退到最近一份发布。注册表 V5 由 NOT_IMPLEMENTED 改 IMPLEMENTED、evidence C→B，至此 22 条指标全部 implemented、无 C 级证据。
+- [测试] `tests/test_capital_regime_ncd_etf.py` 增 4 例 V5：只汇总三只 ETF（科创 50 不计）、缺标的写入 detail 与 note、认购量为 0 判 MISSING、空表判 MISSING；`test_capital_regime.py` 把 V5 断言改 IMPLEMENTED 并把 `missing`/`pending` 都放开为空。合计 57 例通过。
+- [修复] E10 CNH HIBOR 取数超时：`fetch_hibor_overnight` 原来走 `ak.rate_interbank`，该封装会把整条序列 113 页翻完，上游慢时单次耗时 222 秒、超过 75 秒预算，页面长期显示「取数失败」。改为直连同一东财表（`RPT_IMP_INTRESTRATEN`，`MARKET_CODE=005` + `CURRENCY_CODE=CNH` + `INDICATOR_ID=001`，降序取 30 行）约 3–4 秒，akshare 仅作兜底；整页刷新耗时从 84 秒降到 34 秒，环境层补齐 10/10。
+- [新功能] E8 OMO 净投放接源（口径 2026-12-16 用户确认）：`fetch_omo_operations` 抓央行「公开市场业务交易公告」列表页（`zhengcehuobisi/125207/125213/125431/125475`，一页 20 篇≈4 周）再逐篇取正文，从 `<meta name="Description">` 里解析「期限 + 操作利率 + 投标量 + 中标量」，**用中标量入账**（投标量不等于实际投放）；`compute_e8_omo` 算 `投放_t − 到期_t`，按操作日归属、只计公开市场逆回购（隔夜/7 天等，不含 MLF、买断式、国库现金定存、央票互换），到期按期限自然日累加（隔夜→下一交易日，期限腿落非交易日顺延到下一交易日）。2026-12-16 实测 −1280 亿元（投放 535 亿、到期 12-15 的 1815 亿）。
+- [测试] `tests/test_capital_regime_ncd_etf.py` 增 7 例 E8：解析取中标量、多期限句子兜底、缺日期报错、隔夜到期落下一交易日（12-11 周五→12-14 周一）、7 天腿按自然日、落点周末顺延、净投放正负、空序列 MISSING；`test_capital_regime.py` 放开 `pending == set()` 并把 E8 断言改 IMPLEMENTED。合计 53 例通过。
+- [新功能] S4 汇金/中证金融持仓接源（季频 + 滞后一季，用户确认口径）：`fetch_sovereign_fund_holdings` 不用全市场十大股东批量接口（135 页、约 20 秒/页，实测 143 秒断流），改为固定样本篮子（工 601398 / 建 601939 / 农 601288 / 中 601988）逐只取东财 F10 十大股东，匹配「汇金」（投资 + 资管）与「证券金融」，算三家在篮子内的持股数量合计环比。2026-09-30 vs 2026-06-30 实测 614,611,952,893 股 → 同值，0.0%。note 明写「样本不代表汇金全部持仓，ETF 与券商未覆盖」。
+- [修复] S6 取数失败不再直接判 failed：新增 `_s6_from_store()`，上交所接口失败时退回本地库最近两个快照算环比，note 注明「本次未取到新数据，读数取自本地库最近两个快照」；取回的每一份快照都落库（此前只存最新一天），跨期天数与基准日期写在 detail 里。实测 2026-12-16 +0.152%（vs 12-15，合计 20,560,199.13 vs 20,528,989.13 万份）。
+- [测试] `tests/test_capital_regime_ncd_etf.py` 增 2 例：取数失败退库内两日算出 +2.0% 并带来源说明、库内只有一天时兜底返回 None；连同既有用例共 45 例通过。
+- [修复] Efinance 日线成交量单位错 100 倍（U4）：`efinance` 的「成交量」是**手**，此前未换算就入库，导致 `stock_daily` 内 Efinance 的 `volume` 比 Akshare / HithinkFinance 小 100 倍（`amount/(volume×close) ≈ 100`）。`EfinanceFetcher._normalize_data` 现在按原始中文列判定后 ×100 转「股」，已在股口径的数据不会被二次放大；存量 565 行用 `scripts/fix-efinance-daily-volume.py --apply` 修正（改前自动备份），修复后全库 ratio 分位 p01 0.96 / p50 1.004 / p99 1.16，越界 0 行。
+- [新功能] 日线单位量级自检（U4/U8）：`src/services/daily_unit_audit.py` 用 `amount ≈ volume × close` 做量级校验，`save_daily_data` 落库前调用，**只告警不改数值、不阻断写入**；阈值 `[0.01, 100]` 可配置，不写死业务区间。配套只读审计脚本 `scripts/check-daily-units.py`（`--code` / `--json`，有越界时退出码 1）。
+- [文档] 新增 `docs/data-unit-conventions.md`：日线字段目标单位、各源换算现状、宏观 pp 与 % 的约定、金额/市值校验原则（不做绝对区间断言，优先跨源交叉比对），以及改单位时的检查清单（U4/U8/U10）。
+- [测试] 新增 `tests/test_efinance_volume_unit.py` 2 例：中文列成交量手→股换算、已是标准列时不得重复乘 100。
+- [新功能] 停复牌显式状态（简报 D10 第一步）：新增 `src/services/trading_status_service.py`，基于 `ak.stock_tfp_em` 按日期区间判定 A 股当日是否停牌，四态 `active` / `suspended` / `unknown` / `not_applicable`，结果写入 `report.meta.trading_status`（含停牌类型、原因、起止、预计复牌）。数据源是**停牌事件清单**不是当日名单，未来起始日不命中、截止日为空按仍在停处理；按日缓存 `data/cache/suspension/`，成功才写盘，取数失败降级 `unknown` 并说明原因，绝不影响分析主流程。`TRADING_STATUS_LOOKUP=0` 可关闭（测试默认关闭）。只做状态与诊断，不改买卖逻辑、不跳过停牌股、不定复牌规则。详见 `docs/trading-status.md`。
+- [测试] 新增 `tests/test_trading_status_service.py` 11 例：代码归一、当日停牌、连续停牌跨日、未来停牌不误判、已复牌归 active、取数失败降级 unknown、非 A 股不适用、缓存不重复取数、失败不写缓存、pandas NaT 截止日、以及 `report.meta.trading_status` 接入点。`test_analysis_api_contract.py` 123 例复跑通过（测试内不再打外部接口）。
+- [修复] 回测补数把「数据为空」误计为上游故障（复核意见）：`_try_fill_daily_data` 的第二返回值改为失败**类别**（`error` / `empty`），只有 `error`（含全源不可用）计入 `source_unavailable`，请求成功但窗口内无数据单列为 `refill_empty`；`insufficient_data` 统计不变。
+- [修复] 复权口径登记改为随数据传递：`BaseFetcher.resolved_daily_adjust_mode()` + `df.attrs["adjust_mode"]`，存储层优先采信运行时口径，来源名映射只作兜底；TickFlow/TickPlus 配置成 `none`/`backward` 时不再被登记成 `qfq`（additive 模式分别记为 `qfq_additive`/`hfq_additive`）。
+- [修复] S5 合约到期日错配：优先用 `match_main_contract(cffex)` 取具体主力合约（如 `IF2612`）及其真实交割日，`detail.contract` / `detail.expiry_is_approx` 显式返回；只能拿连续 `IF0` 或合约已到期时退回按行情月推算并标 `approx=true`，note 提示换月附近失真。
+- [改进] 代理口径写进名称与说明：V4 改名「量比（上证综指成交额代理）」，S2/S3 标注「估值代理」并在 note 说明中位数 PE 不等同加权整体法 PE、ERP 不等同加权盈利收益率。
+- [测试] 新增 `tests/test_adjust_mode_registration.py`（6 例：运行时口径解析 + 落库优先级）；`test_backtest_service` 补 3 例区分 `empty`/`error`；`test_capital_regime` 补 3 例 S5 合约到期日；`test_storage` 的 adjust_mode 用例区分「已知不复权（none）」与「来源未登记（NULL）」。
+- [新功能] 本地 DuckDB 新鲜度自检 `scripts/check-duckdb-freshness.py`（D1）：按 A 股交易日历算「库内最新 bar vs 最近已收盘交易日」，落后超阈值（默认 3 个交易日）以非零码退出并给同步提示；`start-web-macos.sh` 启动时打一行提醒，不改 fetcher 现有回退逻辑。2026-12-13 实测：库内最新 2026-11-20，落后 15 个交易日。
+- [新功能] USDCNH 每日快照落库（D9）：E9 取到新浪即期报价后按日 upsert 到 `portfolio_fx_rates`（`USD/CNH`、`source=sina_cnh`），开始积累历史序列；落库失败只记日志，可用 `CAPITAL_REGIME_PERSIST_FX=0` 关闭。
+- [新功能] 搜索链路诊断留痕（简报 1-3）：provider 调用与日期过滤统计追加写入 `logs/search-diagnostics.jsonl`，含 provider、操作、返回条数、丢弃原因（unknown/old/future）与生效窗口，用于追「为什么最终 0 条」。说明见 `docs/search-diagnostics.md`。
+
+- [改进] 海外与港股数据决策落地（2026-12-13）：日/韩/台日线不再纳入覆盖（此前仅 yfinance 单源、限流即全线无数据），`_DAILY_MARKET_FETCHER_SUPPORT` 收敛为 cn/hk/us，请求日韩台时明确报「暂无可用数据源」并补中文市场标签；回测补数失败新增 `source_unavailable` 计数，把「上游不可用」与「该标的确实无后续行情」分开，`insufficient` 统计口径不变；`market_context.py` 的港股上下文补「报价延迟、不得当作实时成交价」提示（D3 决策 C）。
+- [新功能] 宏观资金环境 4 项指标落地（D8 口径评审后）：S2 全市场中位数 PE 的 60 个月滚动分位、S3 股债利差 ERP（pp）、S5 IF 主力年化基差率（IF0 对沪深 300，365 自然日、剩余天数算到当月第三个周五）、V4 量比（5 日窗口，上证综指成交额代理）。`implemented` 由 13 增至 17，E8 与 S6 仍待办。2026-12-13 实测读数：S2 27.12%、S3 1.57pp、S5 −10.91%、V4 1.18 倍。
+- [测试] `tests/test_capital_regime.py` 补 4 个新源的 fixture 与读数断言；状态分布断言改为 `pending_design == {E8, S6}`。
+
+- [改进] 日线入库口径统一为前复权（qfq）：`TickFlowFetcher` 默认复权由 `none` 改为 `forward`（非法配置回落 forward 而非不复权）；`TickPlusFetcher` 默认改 `forward` 且管理器显式传参（此前构造不传，恒用不复权）；`FutuFetcher` 日线 `autype` 由 `AuType.NONE` 改为 `AuType.QFQ`；`adjust_mode` 登记表补齐 TickFlow/TickPlus/Futu 为 `qfq`，Tushare/Pytdx 如实登记 `none`（启用前需改造）。新增 `scripts/verify-adjust-mode-sources.py` 与 `docs/adjust-mode-verification.md`：600519 151 个交易日实测，akshare/hithink_finance/tencent 逐日一致、baostock 除权前段偏差 0.28%，新浪同源 qfq/不复权比值在 2026-06-26 出现 2.37% 因子跳变，确认前复权链路生效。
 - [修复] 第 1 批 1-1/1-2 口径收尾：`HithinkFinanceFetcher._normalize_data` 先按日期升序再计算 pct_chg，并做 inf guard（此前未排序：接口倒序返回时整列错位）；`pct_chg` 改为 `save_daily_data` **落库时链式重算**——取批内最早日期之前库内最近 `close` 作种子，按日期升序逐行差分，与抓取值偏差超 0.5pp 才覆盖，无昨收且无抓取值时落 NULL 而非 0.0（0.0 语义即平盘，会把缺失伪装成真实涨跌幅；603799 2026-12-09 曾记 −1.76 而 close 差分实为 +1.889，600519 2026-10-08 曾记 0.0）；akshare 新浪/腾讯与 hithink_duckdb 取数侧取消 `fillna(0)`，保留首行 NaN 交落库层处理。`adjust_mode` 新增 `_STOCK_DAILY_ADJUST_MODE_BY_SOURCE` 登记表（仅收代码已核实口径的源，未核实源写 NULL 不猜测），insert/upsert/`to_dict` 全链路写入；Longbridge 日线归 `qfq`（`longbridge_fetcher.py:892` 的 `AdjustType.ForwardAdjust`，`：712` 的 `NoAdjust` 只服务量比 6 根 bar，勿据此判定日线口径）。库内 4078 行复核：`pct_chg` 超容差不一致 0，NULL 6 行（均为各序列首行）。
 - [测试] 新增 `tests/test_stock_daily_pct_chg_repair.py`（5 例）：首行无昨收落 NULL、符号相反被差分覆盖、跨批次用库内前收回算、容差内不改写、`adjust_mode` 随来源且 Longbridge 为 qfq。
 - [修复] 补 `stock_daily.adjust_mode` 的自愈式迁移：`StockDaily` 新增该列后 SQLite 存量库并不会自动加列，导致所有读取日线的查询报 `no such column: stock_daily.adjust_mode`（2026-12-12 19:09 起 50 条回测全部 `error`）。新增 `_ensure_stock_daily_adjust_mode()`，启动时按 `canonical_id` 同款模式 `ALTER TABLE ... ADD COLUMN`（可空，存量行为 NULL 表示未知，不做猜测）；重启后 600519 强制回测 27 条 `errors=0`，相关测试 94 passed。
@@ -92,6 +120,24 @@ and this project adheres to [Semantic Versioning](https://semver.org/).
 
 - [改进] Agent 轨迹评估增加独立股票范围诊断与干扰股票样例，区分越界请求、运行时拦截和无法判定调用，支持多股对比及阶段明细，不改变原指标或退出码。
 - [修复] 报告中的财务金额（`_format_amount_cn`）与三大法人净买卖股数（`_format_net_shares`）在四舍五入后达到下一单位时改用下一单位显示：如 99,999,999 元显示为 `1.00 亿元` 而不是 `10000.00 万元`，9,999.6 元显示为 `1.00 万元` 而不是 `10000 元`。
+
+- [新功能] 资金环境页三层总览区块：页面顶部三张计数卡替换为 `LayerOverview`，每层一行给出「层名 + 职责 + n/m 可读 + 一句话解读 + 缺口指标 ID + 波动层相位」，30 多条口径提示收进默认折叠的 `<details>`，并在下方说明「绿色正常 = 已取到当期数，不代表市场健康」。指标 22 项不逐条罗列，只讲白名单 12 项（env E5/E6/E4/E1、struct S1/S2/S3/S5、vol V1/V2/V4）。
+- [新功能] 解读字典 `apps/dsa-web/src/components/capitalRegime/interpretations.ts`：17 个 builder 返回结构化片段 `{key, params}`（不在代码里拼中文，交由 i18n），另有 `summaryMetrics` / `gapMetrics` / `pickMarketPhase` 与 3 条描述性信号规则（总量与等权口径分歧、跌多但成交额集中在上涨股、覆盖最低层）。解读只到「事实 + 描述性解读」两级，一律不写判定、评分、操作提示。
+- [测试] 新增 `interpretations.test.ts`（7 例）与 `LayerOverview.test.tsx`（3 例，用真实快照渲染并断言不含 L3 判定词）。
+- [工具] 新增 `scripts/check-capital-regime-wording.py`：只扫 `capitalRegime.interp.*` 与 `capitalRegime.overview.signal.*` 词条，拦截宽松/收紧/高估/低估/偏松/偏紧等判定词（免责声明类豁免），当前 76 条词条 0 命中。
+
+- [新功能] 资金环境页每层给出状态结论（用户拍板放开 L3a）：新增 `verdicts.ts`，环境层按 E6（DR007 − 政策利率）四档判「偏松 / 中性偏松 / 紧平衡 / 偏紧」，结构层按 S2 分位判位置、S3 股债利差判赔率，波动层按 V4 量比判量能、V1 广度判普涨/分化/普跌；每层结论后紧跟判据读数，判定区间集中在 `VERDICT_THRESHOLDS` 并在页面脚注公开数字。关键判据缺失时显示「关键判据缺失」，不拿其它指标凑。预测与买卖动作仍然禁止。
+- [改进] 措辞检查口径调整：`scripts/check-capital-regime-wording.py` 扫描范围扩到 `verdict.*`，禁用词从「判定词」改为「动作词与评级词」（买卖、加减仓、仓位、目标价、止损止盈、评分、档位、星级、评级、推荐），免责声明短语先剔除再扫；124 条词条 0 命中。
+- [文档] `capitalRegime.disclaimer`、`overview.legend` 与后端 `DISCLAIMER` 同步改写：去掉与新行为矛盾的「不输出档位判定」「只做汇总解释」，改为「只给一句状态结论与依据，不设评分、不排档位、不给仓位动作」。
+
+- [新功能] 宏观资金环境快照落库 + 只在点刷新时更新：新增 `capital_regime_snapshots` 表（按 `as_of` 一行完整三层 JSON）与 `CapitalRegimeRepository`；`GET /api/v1/capital-regime` 默认读库（毫秒返回，`served_from=db`），只有 `refresh=true` 才重新抓上游并覆盖当日行（`served_from=fresh`）；库为空时自动生成一次。页面打开不再触发取数，右上角「生成时间」后标注「本地库缓存 / 本次实时」。只请求部分层时不落库，避免写入半份快照；落库失败只记日志，`CAPITAL_REGIME_PERSIST_SNAPSHOT=0` 可关。实测：首次 75.1 秒生成并写库，后续请求 4 毫秒返回。
+- [测试] 新增 `tests/test_capital_regime_cache.py` 8 例：按日 upsert 只留一行、跨日查询、缓存命中不调上游、缓存缺失时生成并落库、`refresh=true` 绕过缓存、部分层请求不落库、按层裁剪缓存。
+
+- [新功能] 宏观资金环境 E7 接源：1Y 同业存单（AAA）利率改由中国货币网「债券收盘收益率曲线」取数（`ak.bond_china_close_return`），日频，取 1Y 节点；个别交易日曲线止于 11M 时取 1 年内最长节点并在 `note`/`detail.term_years` 标注，不冒充 1Y。E7 由「无可用数据源」改为已实现，证据等级 C→B。
+- [新功能] 宏观资金环境 S6 接源：宽基 ETF 份额变化率改为上交所 ETF 基金份额日频快照（`query.sse.com.cn`），池为沪市 4 只宽基（510050/510300/510500/588000），读数 = 合计份额环比；披露滞后一个交易日，深市份额接口只给最新快照无法算环比故未纳入，跨多日时标记 `stale` 并在 note 写明跨期天数。S6 由「待定口径」改为已实现。
+- [测试] 新增 `tests/test_capital_regime_ncd_etf.py` 7 例：1Y 节点读取、11M 兜底标注、as_of 与空输入、ETF 合计环比、单快照缺失、跨期标记 stale、单侧缺码剔除。
+
+- [新功能] S6 份额基准落库：新增 `capital_regime_etf_shares` 表（`share_date` 唯一）与 `CapitalRegimeEtfShareRepository`；每次取到的 ETF 份额按日 upsert，当次只拿到一份快照时退回库里最近一天做基准，并在读数 note 注明来源，跨期超 5 个自然日记 `stale`。`etf_shares` 源预算放宽到 110 秒，页内分页请求带退避重试以吸收上交所偶发断连。
 
 ## [3.33.0] - 2026-10-15
 

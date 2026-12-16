@@ -4,6 +4,7 @@
 from __future__ import annotations
 
 import asyncio
+import os
 import concurrent.futures
 import time
 import threading
@@ -20,6 +21,9 @@ import starlette.testclient
 from anyio._backends import _asyncio
 
 T = TypeVar("T")
+
+# 停牌状态查询默认不在测试里打外部接口（D10）；需要验证时显式传 fetch。
+os.environ.setdefault("TRADING_STATUS_LOOKUP", "0")
 
 _original_call_soon_threadsafe = asyncio.BaseEventLoop.call_soon_threadsafe
 

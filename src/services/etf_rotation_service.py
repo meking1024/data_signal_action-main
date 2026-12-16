@@ -123,7 +123,8 @@ def load_closes(
         eligible = []
         for fetcher in fetcher_manager._get_fetchers_snapshot():
             if isinstance(fetcher, TickPlusFetcher):
-                # Rotation requires adjusted prices; keep ordinary analysis unadjusted.
+                # Rotation requires adjusted prices; the global default is now forward too,
+            # but clone explicitly so a locally overridden fetcher cannot leak raw prices.
                 eligible.append(TickPlusFetcher(fetcher.api_key, fetcher.priority, kline_adjust="forward"))
             elif fetcher.name in {"EfinanceFetcher", "AkshareFetcher", "BaostockFetcher"} or (
                 fetcher.name == "TickFlowFetcher" and fetcher.kline_adjust == "forward"

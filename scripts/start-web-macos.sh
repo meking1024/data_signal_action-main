@@ -90,6 +90,10 @@ PY
 
 cd "$ROOT_DIR"
 
+# 主源（本地 DuckDB）新鲜度提示：陈旧时 fetcher 会静默回退网络源，
+# 启动时打一行提醒即可，不影响启动流程（D1 健康检查）。
+"$PYTHON" "$ROOT_DIR/scripts/check-duckdb-freshness.py" 2>/dev/null || true
+
 for attempt in $(seq 1 "$MAX_LAUNCH_ATTEMPTS"); do
   # A just-stopped instance can leave FIN_WAIT_2 sockets on the port; main.py's
   # bind probe has no SO_REUSEADDR, so wait for the listener to disappear.

@@ -13,10 +13,16 @@ from src.services.capital_regime.models import (
     RegimeSnapshot,
 )
 from src.services.capital_regime.registry import METRIC_SPECS, SPECS_BY_ID
-from src.services.capital_regime.service import CapitalRegimeService
+from src.services.capital_regime.service import (
+    CapitalRegimeService,
+    load_persisted_snapshot,
+    persist_snapshot,
+)
 
 __all__ = [
     "CapitalRegimeService",
+    "load_persisted_snapshot",
+    "persist_snapshot",
     "DataStatus",
     "ImplementationStatus",
     "Layer",

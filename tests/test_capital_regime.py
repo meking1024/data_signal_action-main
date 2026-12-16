@@ -86,7 +86,82 @@ def fake_sources(monkeypatch):
     monkeypatch.setattr(fetchers, "fetch_hibor_overnight", _hibor)
     monkeypatch.setattr(fetchers, "fetch_market_snapshot", _snapshot)
     monkeypatch.setattr(fetchers, "fetch_gdp_quarterly", _gdp)
+    def _market_pe():
+        dates = pd.date_range(end="2026-12-01", periods=72, freq="MS")
+        pe = pd.Series(range(72), dtype="float64") / 10 + 20
+        return _frame(date=dates, middle_pe=pe)
+
+    def _if_main():
+        return _frame(
+            date=pd.to_datetime(["2026-12-10", "2026-12-11"]),
+            close=[3600.0, 3610.0],
+        )
+
+    def _hs300_daily():
+        return _frame(
+            date=pd.to_datetime(["2026-12-10", "2026-12-11"]),
+            close=[3620.0, 3629.1],
+        )
+
+    def _index_amount():
+        dates = pd.date_range(end="2026-12-11", periods=10, freq="B")
+        return _frame(date=dates, amount=[100.0] * 9 + [150.0])
+
+    def _ncd():
+        return _frame(
+            date=pd.to_datetime(["2026-12-10", "2026-12-11"]),
+            term_years=[1.0, 1.0],
+            ncd_1y=[1.71, 1.69],
+        )
+
+    def _etf_shares():
+        return _frame(
+            date=pd.to_datetime(["2026-12-10"] * 2 + ["2026-12-11"] * 2),
+            code=["510300", "588000", "510300", "588000"],
+            name=["300ETF", "科创50", "300ETF", "科创50"],
+            shares=[100.0, 50.0, 102.0, 51.0],
+        )
+
+    def _sovereign():
+        return _frame(
+            period=["20260930", "20260930", "20260630", "20260630"],
+            code=["601398", "601988", "601398", "601988"],
+            name=["工商银行", "中国银行", "工商银行", "中国银行"],
+            hj_shares=[100.0, 200.0, 98.0, 196.0],
+            zj_shares=[10.0, 20.0, 10.0, 20.0],
+        )
+
+    def _omo():
+        return _frame(
+            date=pd.to_datetime(["2026-12-10", "2026-12-11"]),
+            tenor=["隔夜", "隔夜"],
+            amount=[1200.0, 900.0],
+        )
+
+    monkeypatch.setattr(fetchers, "fetch_sovereign_fund_holdings", _sovereign)
+    def _option_stats():
+        return _frame(
+            date=pd.to_datetime(["2026-12-11"] * 4),
+            underlying=["510050", "510300", "510500", "588000"],
+            call_vol=[100.0, 200.0, 300.0, 1000.0],
+            put_vol=[80.0, 150.0, 270.0, 400.0],
+            call_oi=[1000.0, 2000.0, 3000.0, 9000.0],
+            put_oi=[900.0, 1600.0, 2700.0, 4000.0],
+        )
+
+    monkeypatch.setattr(fetchers, "fetch_omo_operations", _omo)
+    monkeypatch.setattr(fetchers, "fetch_option_daily_stats", _option_stats)
+    monkeypatch.setattr(fetchers, "fetch_ncd_1y_yield", _ncd)
+    # 单元测试不写真实库：份额仓储换成 None，_s6_with_history 会跳过落库
+    from src.services.capital_regime import service as cr_service
+
+    monkeypatch.setattr(cr_service, "_etf_share_repo", lambda: None)
+    monkeypatch.setattr(fetchers, "fetch_broad_etf_shares", _etf_shares)
     monkeypatch.setattr(fetchers, "fetch_hsi_daily", _hsi)
+    monkeypatch.setattr(fetchers, "fetch_market_pe_monthly", _market_pe)
+    monkeypatch.setattr(fetchers, "fetch_if_main_daily", _if_main)
+    monkeypatch.setattr(fetchers, "fetch_hs300_daily", _hs300_daily)
+    monkeypatch.setattr(fetchers, "fetch_cn_index_amount_daily", _index_amount)
     return True
 
 
@@ -103,13 +178,16 @@ def test_registry_shape():
     grades = {}
     for spec in METRIC_SPECS:
         grades[spec.evidence] = grades.get(spec.evidence, 0) + 1
-    assert grades == {"A": 3, "B": 16, "C": 3}
+    # 2026-12-16 E7/S4/E8/V5 接源后证据等级 C -> B，无 C 级
+    assert grades == {"A": 3, "B": 19}
 
     pending = {s.id for s in METRIC_SPECS if s.design_status is ImplementationStatus.PENDING_DESIGN}
-    assert pending == {"E8", "S2", "S3", "S5", "S6", "V4"}
+    # 2026-12-16 E8 口径确认后接源，22 条指标已无待设计项
+    assert pending == set()
 
     missing = {s.id for s in METRIC_SPECS if s.design_status is ImplementationStatus.NOT_IMPLEMENTED}
-    assert missing == {"E7", "S4", "V5"}
+    # 2026-12-16 V5 接源后 22 条指标全部 implemented
+    assert missing == set()
 
 
 # ------------------------------------------------------------------ policy rate
@@ -233,10 +311,30 @@ def test_snapshot_returns_22_metrics_with_status(fake_sources):
     by_id = {m.id: m for ms in snapshot.layers.values() for m in ms}
     assert by_id["E5"].value == pytest.approx(1.27)
     assert by_id["E6"].detail["anchor_type"] == "overnight"
-    assert by_id["E7"].implementation_status is ImplementationStatus.NOT_IMPLEMENTED
-    assert by_id["E8"].implementation_status is ImplementationStatus.PENDING_DESIGN
-    assert by_id["S2"].implementation_status is ImplementationStatus.PENDING_DESIGN
-    assert by_id["V5"].implementation_status is ImplementationStatus.NOT_IMPLEMENTED
+    assert by_id["E7"].implementation_status is ImplementationStatus.IMPLEMENTED
+    assert by_id["E7"].value == pytest.approx(1.69)
+    assert by_id["E7"].detail["term_years"] == pytest.approx(1.0)
+    assert by_id["S6"].implementation_status is ImplementationStatus.IMPLEMENTED
+    # 合计份额 150 -> 153
+    assert by_id["S6"].value == pytest.approx(2.0)
+    assert by_id["S4"].implementation_status is ImplementationStatus.IMPLEMENTED
+    # 汇金+证金 324 -> 330
+    assert by_id["S4"].value == pytest.approx(330 / 324 * 100 - 100, abs=1e-3)
+    assert by_id["S4"].as_of == "2026-09-30"
+    assert by_id["E8"].implementation_status is ImplementationStatus.IMPLEMENTED
+    # 12-10 投放 1200 到期 0（无前序操作可见）；12-11 投放 900 到期 1200
+    assert by_id["E8"].value == pytest.approx(-300.0)
+    assert by_id["E8"].detail["injected"] == pytest.approx(900.0)
+    assert by_id["E8"].detail["matured"] == pytest.approx(1200.0)
+    assert by_id["S2"].implementation_status is ImplementationStatus.IMPLEMENTED
+    assert by_id["S2"].data_status is DataStatus.OK
+    assert by_id["S3"].value == pytest.approx(100 / by_id["S2"].detail["middle_pe"] - 1.51, abs=0.02)
+    assert by_id["S5"].detail["days_to_expiry"] > 0
+    assert by_id["V4"].value == pytest.approx(1.5)
+    assert by_id["V5"].implementation_status is ImplementationStatus.IMPLEMENTED
+    # 池内 (80+150+270) / (100+200+300)，科创 50 不计
+    assert by_id["V5"].value == pytest.approx(500 / 600, abs=1e-3)
+    assert by_id["V5"].detail["pcr_open_interest"] == pytest.approx(5200 / 6000, abs=1e-3)
     assert by_id["E9"].data_status is DataStatus.OK
 
 
@@ -303,12 +401,12 @@ def test_failed_metric_keeps_its_registry_status():
     from src.services.capital_regime.registry import spec_by_id_or_none
     from src.services.capital_regime.service import _failed
 
-    pending = _failed(spec_by_id_or_none("E8"), RuntimeError("upstream down"))
-    assert pending.data_status is DataStatus.FAILED
-    assert pending.implementation_status is ImplementationStatus.PENDING_DESIGN
+    impl = _failed(spec_by_id_or_none("E8"), RuntimeError("upstream down"))
+    assert impl.data_status is DataStatus.FAILED
+    assert impl.implementation_status is ImplementationStatus.IMPLEMENTED
 
     absent = _failed(spec_by_id_or_none("V5"), RuntimeError("upstream down"))
-    assert absent.implementation_status is ImplementationStatus.NOT_IMPLEMENTED
+    assert absent.implementation_status is ImplementationStatus.IMPLEMENTED
 
     live = _failed(spec_by_id_or_none("E10"), RuntimeError("upstream down"))
     assert live.implementation_status is ImplementationStatus.IMPLEMENTED
@@ -359,3 +457,68 @@ def test_breadth_metrics_share_one_source_family():
 
     families = {spec_by_id_or_none(mid).source_family for mid in ("V1", "V2", "V3")}
     assert len(families) == 1
+
+
+# ------------------------------------------------------------------ S5 expiry
+def _s5_frames(contract=None, expiry=None, approx=None):
+    import pandas as pd
+
+    fut = pd.DataFrame(
+        {
+            "date": pd.to_datetime(["2026-12-10", "2026-12-11"]),
+            "close": [3600.0, 3610.0],
+        }
+    )
+    spot = pd.DataFrame(
+        {
+            "date": pd.to_datetime(["2026-12-10", "2026-12-11"]),
+            "close": [3620.0, 3629.1],
+        }
+    )
+    if contract is not None:
+        fut.attrs["contract"] = contract
+    if expiry is not None:
+        fut.attrs["expiry"] = expiry
+    if approx is not None:
+        fut.attrs["approx"] = approx
+    return fut, spot
+
+
+def test_s5_uses_contract_expiry_when_contract_is_known():
+    """拿到具体合约（IF2612）时，到期日必须是合约月，不按行情月猜。"""
+
+    from src.services.capital_regime.metrics import compute_s5_if_basis
+
+    fut, spot = _s5_frames(contract="IF2612", expiry="2026-12-18", approx=False)
+    reading = compute_s5_if_basis(fut, spot, None)
+
+    assert reading.status.value == "ok"
+    assert reading.detail["contract"] == "IF2612"
+    assert reading.detail["expiry"] == "2026-12-18"
+    assert reading.detail["expiry_is_approx"] is False
+
+
+def test_s5_marks_expiry_as_approx_for_continuous_series():
+    """只能拿连续合约时，到期日为按行情月推算，必须显式标近似。"""
+
+    from src.services.capital_regime.metrics import compute_s5_if_basis
+
+    fut, spot = _s5_frames()  # 无 attrs，等价于连续序列
+    reading = compute_s5_if_basis(fut, spot, None)
+
+    assert reading.status.value == "ok"
+    assert reading.detail["expiry_is_approx"] is True
+    assert reading.detail["contract"] == "IF0"
+    assert reading.note and "推算" in reading.note
+
+
+def test_s5_falls_back_to_approx_when_contract_already_expired():
+    """合约到期日早于行情日（换月切换滞后）时退回近似，不给出错配到期日。"""
+
+    from src.services.capital_regime.metrics import compute_s5_if_basis
+
+    fut, spot = _s5_frames(contract="IF2611", expiry="2026-11-20", approx=False)
+    reading = compute_s5_if_basis(fut, spot, None)
+
+    assert reading.detail["expiry_is_approx"] is True
+    assert reading.detail["expiry"] == "2026-12-18"

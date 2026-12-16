@@ -12,6 +12,7 @@
 
 import logging
 import copy
+import os
 import uuid
 from typing import Optional, Dict, Any, Callable, List
 
@@ -180,6 +181,34 @@ class AnalysisService:
         finally:
             reset_run_diagnostic_context(locals().get("diag_token"))
     
+    @staticmethod
+    def _resolve_trading_status(code: Any) -> Dict[str, Any]:
+        """查停牌状态，任何异常都降级为 unknown，绝不影响主流程。
+
+        ``TRADING_STATUS_LOOKUP=0`` 可整体关闭（测试与大批量离线跑时用）。
+        """
+        if os.environ.get("TRADING_STATUS_LOOKUP", "1").strip().lower() in ("0", "false", "no", "off"):
+            return {
+                "status": "unknown",
+                "as_of": None,
+                "source": "akshare.stock_tfp_em",
+                "suspension": None,
+                "note": "停牌状态查询已关闭（TRADING_STATUS_LOOKUP=0）",
+            }
+        try:
+            from src.services.trading_status_service import get_trading_status
+
+            return get_trading_status(code)
+        except Exception as exc:  # 诊断字段不能成为分析失败的原因
+            logger.warning("停牌状态查询失败 %s: %s", code, exc)
+            return {
+                "status": "unknown",
+                "as_of": None,
+                "source": "akshare.stock_tfp_em",
+                "suspension": None,
+                "note": f"停牌状态查询异常（{type(exc).__name__}），未做判断",
+            }
+
     def _build_analysis_response(
         self, 
         result: Any, 
@@ -236,6 +265,9 @@ class AnalysisService:
             stock_code=result.code,
         )
         
+        # D10：停复牌显式状态（只做诊断，不阻断分析、不改买卖结论）
+        trading_status = self._resolve_trading_status(result.code)
+
         # 构建报告结构
         report = {
             "meta": {
@@ -250,6 +282,7 @@ class AnalysisService:
                 "model_used": getattr(result, "model_used", None),
                 "market_phase_summary": market_phase_summary,
                 "asset_type": asset_type_from_canonical_code(result.code),
+                "trading_status": trading_status,
             },
             "summary": {
                 "analysis_summary": result.analysis_summary,

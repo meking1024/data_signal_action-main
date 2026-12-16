@@ -21,7 +21,7 @@ class TickPlusFetcher(BaseFetcher):
     name = "TickPlusFetcher"
     priority = 0
 
-    def __init__(self, api_key: str, priority: int = 0, *, kline_adjust: str = "none"):
+    def __init__(self, api_key: str, priority: int = 0, *, kline_adjust: str = "forward"):
         if kline_adjust not in _ADJUSTMENTS:
             raise ValueError("Unsupported TickPlus adjustment mode")
         self.api_key = api_key.strip()
@@ -127,6 +127,10 @@ class TickPlusFetcher(BaseFetcher):
     def _number(value):
         value = safe_float(value)
         return value if value is not None and math.isfinite(value) else None
+
+    def resolved_daily_adjust_mode(self) -> str:
+        """按实例的 ``kline_adjust`` 返回落库口径（none/forward/backward）。"""
+        return {"none": "none", "forward": "qfq", "backward": "hfq"}.get(self.kline_adjust, "none")
 
     def _quote_from_row(self, row, code, symbol, *, factor):
         def number(basic, metric):

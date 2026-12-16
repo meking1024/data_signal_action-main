@@ -172,7 +172,7 @@ class TestTickFlowFetcher(unittest.TestCase):
         self.assertEqual(fetcher._client.klines.get_calls[0]["symbol"], "600519.SH")
         self.assertEqual(fetcher._client.klines.get_calls[0]["period"], "1d")
         self.assertEqual(fetcher._client.klines.get_calls[0]["count"], 30)
-        self.assertEqual(fetcher._client.klines.get_calls[0]["adjust"], "none")
+        self.assertEqual(fetcher._client.klines.get_calls[0]["adjust"], "forward")
         self.assertEqual(df.iloc[0]["volume"], 10000)
         self.assertEqual(df.iloc[1]["volume"], 20000)
         self.assertEqual(df.iloc[1]["amount"], 2500)

@@ -39,6 +39,8 @@ export interface CapitalRegimeLayerSummary {
 export interface CapitalRegimeSnapshot {
   asOf: string | null;
   generatedAt: string;
+  /** db = 读本地库缓存（页面默认）；fresh = 本次实时抓取上游 */
+  servedFrom: 'db' | 'fresh';
   layers: Record<CapitalRegimeLayer, CapitalRegimeMetric[]>;
   summaries: Record<CapitalRegimeLayer, CapitalRegimeLayerSummary>;
   notes: string[];

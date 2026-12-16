@@ -3332,5 +3332,90 @@ class BacktestServiceTestCase(unittest.TestCase):
             self.assertEqual(rows[0].eval_status, "completed")
 
 
+    def test_refill_empty_is_not_counted_as_source_unavailable(self) -> None:
+        """补数成功但无行情 → refill_empty，不能算上游故障。"""
+        analysis_date = date(2026, 1, 5)
+        self._seed_analysis(
+            query_id="q_refill_empty_only",
+            analysis_date=analysis_date,
+            created_at=datetime(2026, 1, 5, 15, 0),
+            operation_advice="买入",
+            trend_prediction="上涨",
+            start_close=100.0,
+            forward_bars=[],
+        )
+        service = BacktestService(self.db)
+        with patch.object(service, "_try_fill_daily_data", return_value=(False, "empty")):
+            stats = service.run_backtest(
+                code="600519",
+                force=False,
+                eval_window_days=5,
+                min_age_days=0,
+                analysis_date_from=analysis_date,
+                analysis_date_to=analysis_date,
+                limit=10,
+            )
+
+        self.assertEqual(stats["processed"], 1)
+        self.assertEqual(stats["insufficient"], 1)
+        self.assertEqual(stats["refill_empty"], 1)
+        self.assertEqual(stats["source_unavailable"], 0)
+
+    def test_refill_error_is_counted_as_source_unavailable(self) -> None:
+        """取数层抛错（含全源不可用）→ source_unavailable，不计 refill_empty。"""
+        analysis_date = date(2026, 1, 5)
+        self._seed_analysis(
+            query_id="q_refill_error_only",
+            analysis_date=analysis_date,
+            created_at=datetime(2026, 1, 5, 15, 0),
+            operation_advice="买入",
+            trend_prediction="上涨",
+            start_close=100.0,
+            forward_bars=[],
+        )
+        service = BacktestService(self.db)
+        with patch.object(service, "_try_fill_daily_data", return_value=(False, "error")):
+            stats = service.run_backtest(
+                code="600519",
+                force=False,
+                eval_window_days=5,
+                min_age_days=0,
+                analysis_date_from=analysis_date,
+                analysis_date_to=analysis_date,
+                limit=10,
+            )
+
+        self.assertEqual(stats["insufficient"], 1)
+        self.assertEqual(stats["source_unavailable"], 1)
+        self.assertEqual(stats["refill_empty"], 0)
+
+    def test_try_fill_daily_data_reports_empty_and_error_kinds(self) -> None:
+        """_try_fill_daily_data 的第二个返回值必须是类别而非错误文本。"""
+        service = BacktestService.__new__(BacktestService)
+        service.db = None  # 只在成功分支用 db，空/异常分支不应触碰
+
+        class _EmptyManager:
+            def get_daily_data(self, **kwargs):
+                return pd.DataFrame(), "AkshareFetcher"
+
+        class _BoomManager:
+            def get_daily_data(self, **kwargs):
+                raise RuntimeError("all providers down")
+
+        with patch("data_provider.base.DataFetcherManager", _EmptyManager):
+            written, kind = service._try_fill_daily_data(
+                code="600519", analysis_date=date(2026, 1, 5), eval_window_days=5
+            )
+        self.assertFalse(written)
+        self.assertEqual(kind, "empty")
+
+        with patch("data_provider.base.DataFetcherManager", _BoomManager):
+            written, kind = service._try_fill_daily_data(
+                code="600519", analysis_date=date(2026, 1, 5), eval_window_days=5
+            )
+        self.assertFalse(written)
+        self.assertEqual(kind, "error")
+
+
 if __name__ == "__main__":
     unittest.main()

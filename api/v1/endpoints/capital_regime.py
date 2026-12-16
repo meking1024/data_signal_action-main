@@ -4,6 +4,9 @@
 Read-only. Returns raw readings for the 22 environment / structure /
 volatility metrics. It never returns a regime tier, score, or allocation
 action.
+
+快照默认从本地库读（页面打开即返回），只有显式 `refresh=true` 才重新抓上游
+并按日期覆盖当日缓存。库里没有记录时，第一次请求会现场生成一次并落库。
 """
 
 from __future__ import annotations
@@ -14,13 +17,30 @@ from fastapi import APIRouter, HTTPException, Query
 
 from api.v1.schemas.capital_regime import CapitalRegimeResponse
 from api.v1.schemas.common import ErrorResponse
-from src.services.capital_regime import CapitalRegimeService
+from src.services.capital_regime import (
+    CapitalRegimeService,
+    load_persisted_snapshot,
+    persist_snapshot,
+)
 
 logger = logging.getLogger(__name__)
 
 router = APIRouter()
 
 _ALLOWED_LAYERS = {"env", "struct", "vol"}
+
+
+def _filter_layers(payload: dict, layer_filter: list[str] | None) -> dict:
+    """缓存里存的是全量三层，按请求参数裁剪后再返回。"""
+
+    if not layer_filter:
+        return payload
+    keep = set(layer_filter)
+    return {
+        **payload,
+        "layers": {k: v for k, v in payload.get("layers", {}).items() if k in keep},
+        "summaries": {k: v for k, v in payload.get("summaries", {}).items() if k in keep},
+    }
 
 
 @router.get(
@@ -43,6 +63,13 @@ def get_capital_regime(
     layers: str | None = Query(
         default=None,
         description="Comma-separated layer filter: env, struct, vol. Defaults to all three.",
+    ),
+    refresh: bool = Query(
+        default=False,
+        description=(
+            "false (default) 读本地库缓存；true 重新抓上游并按 as_of 覆盖当日缓存。"
+            "缓存不存在时总会现场生成一次。"
+        ),
     ),
 ) -> CapitalRegimeResponse:
     layer_filter: list[str] | None = None
@@ -74,8 +101,21 @@ def get_capital_regime(
             ) from exc
 
     try:
-        snapshot = CapitalRegimeService(as_of=date).build_snapshot(layers=layer_filter)
-        return CapitalRegimeResponse.model_validate(snapshot.to_dict())
+        served_from = "fresh"
+        payload = None if refresh else load_persisted_snapshot(as_of=date)
+
+        if payload is None:
+            snapshot = CapitalRegimeService(as_of=date).build_snapshot(layers=layer_filter)
+            payload = snapshot.to_dict()
+            # 只有全量快照才落库，避免把「只取了一层」的半份数据写成当日缓存
+            if layer_filter is None:
+                persist_snapshot(snapshot)
+        else:
+            served_from = "db"
+
+        response = _filter_layers(payload, layer_filter)
+        response["served_from"] = served_from
+        return CapitalRegimeResponse.model_validate(response)
     except HTTPException:
         raise
     except Exception as exc:  # noqa: BLE001 - keep the API boundary fail-open

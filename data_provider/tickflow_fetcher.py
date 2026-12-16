@@ -68,6 +68,17 @@ _SUPPORTED_KLINE_ADJUSTS = {
     "backward_additive",
 }
 
+# SDK 复权枚举 → stock_daily.adjust_mode 登记口径。
+# additive 系列用加减法而非比例法复权，与境内 qfq/hfq 不完全等价，
+# 单独登记为 qfq_additive / hfq_additive，避免被当成同口径混用。
+_KLINE_ADJUST_TO_DB_MODE = {
+    "none": "none",
+    "forward": "qfq",
+    "backward": "hfq",
+    "forward_additive": "qfq_additive",
+    "backward_additive": "hfq_additive",
+}
+
 
 def _parse_env_int(name: str, default: int, minimum: int = 1) -> int:
     raw_value = os.getenv(name)
@@ -101,7 +112,7 @@ class TickFlowFetcher(BaseFetcher):
         self.timeout = timeout
         self.priority = self._normalize_priority(priority)
         self.kline_adjust = self._normalize_adjust(
-            kline_adjust or os.getenv("TICKFLOW_KLINE_ADJUST", "none")
+            kline_adjust or os.getenv("TICKFLOW_KLINE_ADJUST", "forward")
         )
         self.batch_daily_enabled = (
             self._parse_bool(os.getenv("TICKFLOW_BATCH_DAILY_ENABLED"), True)
@@ -266,14 +277,25 @@ class TickFlowFetcher(BaseFetcher):
 
     @staticmethod
     def _normalize_adjust(value: Optional[str]) -> str:
-        normalized = (value or "none").strip().lower()
+        # 入库口径统一为前复权（SDK 取值为 forward）；非法配置回落到 forward
+        # 而非不复权，避免静默写入无法与其它源混表的价格。
+        normalized = (value or "forward").strip().lower()
         if normalized in _SUPPORTED_KLINE_ADJUSTS:
             return normalized
         logger.warning(
-            "Invalid TICKFLOW_KLINE_ADJUST=%r; falling back to none",
+            "Invalid TICKFLOW_KLINE_ADJUST=%r; falling back to forward",
             value,
         )
-        return "none"
+        return "forward"
+
+    def resolved_daily_adjust_mode(self) -> Optional[str]:
+        """把 SDK 的 forward/backward/none 翻译成落库口径。
+
+        这里必须按**实例运行时**的 ``self.kline_adjust`` 返回：该值可由
+        ``TICKFLOW_KLINE_ADJUST`` 或构造参数改写，用来源名（TickFlowFetcher）
+        固定登记 qfq 会在配置成 none/backward 时记错口径。
+        """
+        return _KLINE_ADJUST_TO_DB_MODE.get(self.kline_adjust, "none")
 
     @classmethod
     def _ratio_to_percent(cls, value: Any) -> Optional[float]:

@@ -28,7 +28,7 @@ def test_daily_normalizes_units_dates_change_and_request_contract():
     assert df.iloc[-1].pct_chg == pytest.approx(10)
     assert df.iloc[-1]['close'] == 110
     params = get.call_args.kwargs['params']
-    assert params['dividend'] == '1' and params['period'] == '1d'
+    assert params['dividend'] == '2' and params['period'] == '1d'
     assert params['token'] == 'private-test'
     assert get.call_args.kwargs['timeout'] == 15
 
@@ -240,7 +240,7 @@ def test_rotation_uses_request_local_forward_adjustment(monkeypatch):
     assert not loaded.failed
     assert loaded.sources == {'510300':'TickPlusFetcher'}
     assert get.call_args.kwargs['params']['dividend'] == '2'
-    assert f.kline_adjust == 'none' and manager._get_fetchers_snapshot()[0] is f
+    assert f.kline_adjust == 'forward' and manager._get_fetchers_snapshot()[0] is f
 
 
 @pytest.mark.parametrize('bad', [float('inf'),float('nan'),0,-1])

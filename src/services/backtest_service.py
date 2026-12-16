@@ -100,6 +100,11 @@ class BacktestService:
         completed = 0
         insufficient = 0
         errors = 0
+        # 与 insufficient 分开计数：补数时全部数据源失败（源不可用）属于
+        # 上游故障，不是"该标的真的没有后续行情"，需要能被监控区分。
+        source_unavailable = 0
+        # 补数请求成功但窗口内无数据（数据事实，不是源故障），单独计数
+        refill_empty = 0
         touched_codes: set[str] = set()
         # Same code + session appears once per analysis record; refill once per
         # key so a run with many records does not refetch the same window.
@@ -160,13 +165,25 @@ class BacktestService:
                     )
                 ):
                     fill_key = (daily_identity.refill_code, expected_start_date)
+                    fill_failed_by_source = False
                     if fill_key not in filled_keys:
                         filled_keys.add(fill_key)
-                        self._try_fill_daily_data(
+                        _fill_result = self._try_fill_daily_data(
                             code=daily_identity.refill_code,
                             analysis_date=expected_start_date,
                             eval_window_days=eval_window_days,
                         )
+                        # 兼容被 mock 的历史调用（返回 None / MagicMock）。
+                        fill_failure = (
+                            _fill_result[1]
+                            if isinstance(_fill_result, tuple) and len(_fill_result) == 2
+                            else None
+                        )
+                        # 只有取数层抛错才算源不可用；"empty" 是「该标的无行情」
+                        if fill_failure == "error":
+                            source_unavailable += 1
+                        elif fill_failure == "empty":
+                            refill_empty += 1
                     daily_window = resolve_stock_daily_window(
                         stock_repo=self.stock_repo,
                         code_candidates=daily_code_candidates,
@@ -314,6 +331,11 @@ class BacktestService:
             "saved": saved,
             "completed": completed,
             "insufficient": insufficient,
+            # 上游不可用导致的补数失败条数（同时仍计入 insufficient，
+            # 保持既有统计口径；本字段用于监控区分故障与真无数据）。
+            "source_unavailable": source_unavailable,
+            # 补数请求成功但无数据（数据事实，与 source_unavailable 互斥）
+            "refill_empty": refill_empty,
             "errors": errors,
             "applied_eval_window_days": int(eval_window_days),
             "message": diagnostics.get("message"),
@@ -897,10 +919,20 @@ class BacktestService:
         logger.warning(f"无法确定分析日期，跳过记录: {analysis.code}#{getattr(analysis, 'id', '?')}")
         return None
 
-    def _try_fill_daily_data(self, *, code: str, analysis_date: date, eval_window_days: int) -> None:
+    def _try_fill_daily_data(
+        self, *, code: str, analysis_date: date, eval_window_days: int
+    ) -> tuple[bool, Optional[str]]:
+        """补全日线；返回 (是否写入, 失败类别)。
+
+        失败类别只有两种取值，语义必须分开：
+        - ``"error"``：取数层抛错（含所有源都不可用），属于上游故障；
+        - ``"empty"``：请求成功但该标的在窗口内没有数据，属于数据事实。
+        调用方只应把 ``"error"`` 计入 ``source_unavailable``——把空结果也算
+        进去会把「这只股票确实没行情」误报成「源挂了」。
+        """
         refill_code = str(code or "").strip()
         if not refill_code:
-            return
+            return False, None
 
         try:
             from data_provider.base import DataFetcherManager
@@ -915,10 +947,14 @@ class BacktestService:
                 days=eval_window_days * 2,
             )
             if df is None or df.empty:
-                return
+                # 取数成功、只是没有数据：不计为源故障
+                logger.info(f"补全日线无数据({refill_code}): 窗口内无行情记录")
+                return False, "empty"
             self.db.save_daily_data(df, code=refill_code, data_source=source)
+            return True, None
         except Exception as exc:
             logger.warning(f"补全日线数据失败({refill_code}): {exc}")
+            return False, "error"
 
     def _recompute_summaries(self, *, touched_codes: List[str], eval_window_days: int, engine_version: str) -> None:
         with self.db.get_session() as session:

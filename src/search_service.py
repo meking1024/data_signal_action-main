@@ -3928,6 +3928,24 @@ class SearchService:
                 latest.isoformat(),
             )
 
+        # 无论是否丢弃都留一条统计：kept=0 时正是最需要追查的场景（简报 1-3）
+        try:
+            from src.services.search_diagnostics import record_date_filter as _diag_date_filter
+
+            _diag_date_filter(
+                provider=response.provider,
+                scope=log_scope,
+                total=len(response.results),
+                kept=len(filtered),
+                dropped_unknown=dropped_unknown,
+                dropped_old=dropped_old,
+                dropped_future=dropped_future,
+                window_start=earliest.isoformat(),
+                window_end=latest.isoformat(),
+            )
+        except Exception:  # noqa: BLE001 - 诊断失败不影响搜索
+            pass
+
         return SearchResponse(
             query=response.query,
             results=filtered,
@@ -4025,6 +4043,22 @@ class SearchService:
             cache_hit=cache_hit,
             record_count=record_count,
         )
+        # 同一份统计另存 JSONL，便于事后追「为什么最终 0 条」（简报 1-3）
+        try:
+            from src.services.search_diagnostics import record_provider_run as _diag_provider_run
+
+            _diag_provider_run(
+                provider=provider,
+                operation=operation,
+                success=success,
+                record_count=record_count,
+                latency_ms=latency_ms,
+                cache_hit=cache_hit,
+                error_type=error_type,
+                error_message=error_message,
+            )
+        except Exception:  # noqa: BLE001 - 诊断失败不影响搜索
+            pass
 
     def search_topic_news(
         self,

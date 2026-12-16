@@ -13,19 +13,30 @@ from concurrent.futures import ThreadPoolExecutor
 from datetime import date, datetime
 from typing import Any, Callable
 
+import pandas as pd
+
 from src.services.capital_regime import fetchers
 from src.services.capital_regime.metrics import (
     Reading,
     compute_bond_yield,
     compute_breadth_block,
     compute_dr007,
+    compute_e10_hibor,
     compute_e1_pe_percentile,
     compute_e4_spread,
     compute_e6_gap,
+    compute_e7_ncd,
+    compute_e8_omo,
+    compute_v5_option_pcr,
     compute_e9_cnh,
-    compute_e10_hibor,
     compute_s1_cap_gdp,
+    compute_s2_market_pe_percentile,
+    compute_s3_erp,
+    compute_s4_sovereign_holdings,
+    compute_s5_if_basis,
+    compute_s6_etf_share_change,
     compute_s7_hsi,
+    compute_v4_turnover_ratio,
 )
 from src.services.capital_regime.models import (
     DataStatus,
@@ -45,7 +56,7 @@ from src.services.capital_regime.registry import (
 logger = logging.getLogger(__name__)
 
 DISCLAIMER = (
-    "本接口仅记录宏观资金环境读数，不输出档位判定、评分或配置动作，"
+    "本接口仅记录宏观资金环境读数，不输出评分、档位或配置动作，"
     "不构成任何投资建议。"
 )
 
@@ -127,6 +138,87 @@ def _failed(spec: MetricSpec, exc: Exception) -> MetricResult:
     )
 
 
+def load_persisted_snapshot(*, as_of: str | None = None) -> dict[str, Any] | None:
+    """读取本地库里的快照。
+
+    页面默认走这条路：打开页面只读缓存，不碰上游。库为空时返回 None，
+    由端点决定是否现场生成一次。
+    """
+
+    try:
+        from src.repositories.capital_regime_repo import CapitalRegimeRepository
+
+        return CapitalRegimeRepository().load(as_of=as_of)
+    except Exception as exc:  # noqa: BLE001 - 读缓存失败退化为实时取数
+        logger.warning("load capital regime snapshot failed: %s", exc)
+        return None
+
+
+def persist_snapshot(snapshot: RegimeSnapshot) -> None:
+    """把快照按 as_of 日期写进本地库，同一天重复刷新只覆盖当日行。
+
+    落库失败只记日志，不影响本次返回——缓存是优化，不是正确性前提。
+    """
+
+    import os
+
+    if os.getenv("CAPITAL_REGIME_PERSIST_SNAPSHOT", "1").strip().lower() in {"0", "false", "no", "off"}:
+        return
+
+    try:
+        from src.repositories.capital_regime_repo import CapitalRegimeRepository
+
+        CapitalRegimeRepository().save(
+            payload=snapshot.to_dict(),
+            generated_at=snapshot.generated_at,
+            as_of=snapshot.as_of,
+        )
+    except Exception as exc:  # noqa: BLE001 - 落库失败不影响读数
+        logger.warning("persist capital regime snapshot failed: %s", exc)
+
+
+def _persist_cnh_snapshot(quote: Any) -> None:
+    """把 USDCNH 即期读数按日落库，供后续做历史序列（D9）。
+
+    新浪只给实时快照，没有历史接口；每天读一次就存一条，是最稳的积累方式。
+    任何失败都只记日志，绝不影响指标读数本身。
+    """
+
+    import os
+    from datetime import date as _date, datetime as _dt
+
+    if os.getenv("CAPITAL_REGIME_PERSIST_FX", "1").strip().lower() in {"0", "false", "no", "off"}:
+        return
+
+    value = getattr(quote, "value", None)
+    if not value or value <= 0:
+        return
+
+    rate_date = None
+    stamp = getattr(quote, "quote_time", None)
+    if isinstance(stamp, str) and len(stamp) >= 10:
+        try:
+            rate_date = _date.fromisoformat(stamp[:10])
+        except ValueError:
+            rate_date = None
+    if rate_date is None:
+        rate_date = _dt.now().date()
+
+    try:
+        from src.repositories.portfolio_repo import PortfolioRepository
+
+        PortfolioRepository().save_fx_rate(
+            from_currency="USD",
+            to_currency="CNH",
+            rate_date=rate_date,
+            rate=float(value),
+            source="sina_cnh",
+            is_stale=False,
+        )
+    except Exception as exc:  # noqa: BLE001 - 落库失败不影响读数
+        logger.warning("persist USDCNH snapshot failed: %s", exc)
+
+
 # Which upstream sources each metric needs.
 SOURCE_BY_METRIC: dict[str, tuple[str, ...]] = {
     "E1": ("hs300_pe",),
@@ -135,13 +227,22 @@ SOURCE_BY_METRIC: dict[str, tuple[str, ...]] = {
     "E4": ("bond",),
     "E5": ("dr007",),
     "E6": ("dr007",),
+    "E7": ("ncd",),
+    "E8": ("omo",),
     "E9": ("cnh",),
     "E10": ("hibor",),
     "S1": ("snapshot", "gdp"),
+    "S2": ("market_pe",),
+    "S3": ("market_pe", "bond"),
+    "S4": ("sovereign",),
+    "S5": ("if_main", "hs300"),
+    "S6": ("etf_shares",),
     "S7": ("hsi",),
     "V1": ("snapshot",),
     "V2": ("snapshot",),
     "V3": ("snapshot",),
+    "V4": ("index_amount",),
+    "V5": ("option_pcr",),
 }
 
 
@@ -157,6 +258,15 @@ SOURCE_TIMEOUT_SECONDS: dict[str, float] = {
     "dr007": 45.0,
     "gdp": 45.0,
     "cnh": 20.0,
+    "market_pe": 45.0,
+    "if_main": 45.0,
+    "hs300": 45.0,
+    "index_amount": 45.0,
+    "option_pcr": 30.0,
+    "ncd": 45.0,
+    "omo": 60.0,
+    "etf_shares": 110.0,
+    "sovereign": 90.0,
 }
 _DEFAULT_SOURCE_TIMEOUT = 45.0
 
@@ -175,11 +285,20 @@ class CapitalRegimeService:
             "hs300_pe": fetchers.fetch_hs300_pe,
             "bond": fetchers.fetch_bond_rates,
             "dr007": fetchers.fetch_dr007,
+            "ncd": fetchers.fetch_ncd_1y_yield,
+            "omo": fetchers.fetch_omo_operations,
             "cnh": fetchers.fetch_cnh_spot,
             "hibor": fetchers.fetch_hibor_overnight,
             "snapshot": fetchers.fetch_market_snapshot,
             "gdp": fetchers.fetch_gdp_quarterly,
             "hsi": fetchers.fetch_hsi_daily,
+            "market_pe": fetchers.fetch_market_pe_monthly,
+            "if_main": fetchers.fetch_if_main_daily,
+            "hs300": fetchers.fetch_hs300_daily,
+            "index_amount": fetchers.fetch_cn_index_amount_daily,
+            "option_pcr": fetchers.fetch_option_daily_stats,
+            "etf_shares": fetchers.fetch_broad_etf_shares,
+            "sovereign": fetchers.fetch_sovereign_fund_holdings,
         }
         if needed is not None:
             jobs = {name: fn for name, fn in jobs.items() if name in needed}
@@ -264,6 +383,28 @@ class CapitalRegimeService:
             else:
                 out["E6"] = _mk(spec, reading, implementation=impl)
 
+        # E7
+        spec = spec_by_id_or_none("E7")
+        if spec:
+            src = sources.get("ncd")
+            if isinstance(src, Exception):
+                out["E7"] = _failed(spec, src)
+            elif src is None:
+                out["E7"] = _gap(spec, "negotiable-CD curve unavailable")
+            else:
+                out["E7"] = _mk(spec, compute_e7_ncd(src, self._as_of))
+
+        # E8
+        spec = spec_by_id_or_none("E8")
+        if spec:
+            src = sources.get("omo")
+            if isinstance(src, Exception):
+                out["E8"] = _failed(spec, src)
+            elif src is None:
+                out["E8"] = _gap(spec, "OMO announcements unavailable")
+            else:
+                out["E8"] = _mk(spec, compute_e8_omo(src, self._as_of))
+
         # E9
         spec = spec_by_id_or_none("E9")
         if spec:
@@ -273,6 +414,7 @@ class CapitalRegimeService:
             elif src is None:
                 out["E9"] = _gap(spec, "cnh quote unavailable")
             else:
+                _persist_cnh_snapshot(src)
                 out["E9"] = _mk(spec, compute_e9_cnh(src))
 
         # E10
@@ -308,6 +450,63 @@ class CapitalRegimeService:
             else:
                 out["S7"] = _mk(spec, compute_s7_hsi(src, self._as_of))
 
+        # S2
+        spec = spec_by_id_or_none("S2")
+        if spec:
+            src = sources.get("market_pe")
+            if isinstance(src, Exception):
+                out["S2"] = _failed(spec, src)
+            elif src is None:
+                out["S2"] = _gap(spec, "market pe series unavailable")
+            else:
+                out["S2"] = _mk(spec, compute_s2_market_pe_percentile(src, self._as_of))
+
+        # S3
+        spec = spec_by_id_or_none("S3")
+        if spec:
+            pe_src, bond_src = sources.get("market_pe"), sources.get("bond")
+            if isinstance(pe_src, Exception) or isinstance(bond_src, Exception):
+                out["S3"] = _failed(spec, pe_src if isinstance(pe_src, Exception) else bond_src)
+            elif pe_src is None or bond_src is None:
+                out["S3"] = _gap(spec, "market pe or bond series unavailable")
+            else:
+                out["S3"] = _mk(spec, compute_s3_erp(pe_src, bond_src, self._as_of))
+
+        # S4
+        spec = spec_by_id_or_none("S4")
+        if spec:
+            src = sources.get("sovereign")
+            if isinstance(src, Exception):
+                out["S4"] = _failed(spec, src)
+            elif src is None:
+                out["S4"] = _gap(spec, "sovereign-fund holding period unavailable")
+            else:
+                out["S4"] = _mk(spec, compute_s4_sovereign_holdings(src, self._as_of))
+
+
+        # S5
+        spec = spec_by_id_or_none("S5")
+        if spec:
+            fut_src, spot_src = sources.get("if_main"), sources.get("hs300")
+            if isinstance(fut_src, Exception) or isinstance(spot_src, Exception):
+                out["S5"] = _failed(spec, fut_src if isinstance(fut_src, Exception) else spot_src)
+            elif fut_src is None or spot_src is None:
+                out["S5"] = _gap(spec, "if futures or hs300 spot unavailable")
+            else:
+                out["S5"] = _mk(spec, compute_s5_if_basis(fut_src, spot_src, self._as_of))
+
+        # S6
+        spec = spec_by_id_or_none("S6")
+        if spec:
+            src = sources.get("etf_shares")
+            if isinstance(src, Exception):
+                stored = _s6_from_store()
+                out["S6"] = _mk(spec, stored) if stored is not None else _failed(spec, src)
+            elif src is None:
+                out["S6"] = _gap(spec, "broad ETF share series unavailable")
+            else:
+                out["S6"] = _mk(spec, _s6_with_history(src, self._as_of))
+
         # V1 / V2 / V3
         snap = sources.get("snapshot")
         breadth: dict[str, Reading]
@@ -330,6 +529,28 @@ class CapitalRegimeService:
                 out[mid] = _failed(spec, RuntimeError("snapshot source failed"))
             else:
                 out[mid] = _mk(spec, reading)
+
+        # V5
+        spec = spec_by_id_or_none("V5")
+        if spec:
+            src = sources.get("option_pcr")
+            if isinstance(src, Exception):
+                out["V5"] = _failed(spec, src)
+            elif src is None:
+                out["V5"] = _gap(spec, "SSE option daily stats unavailable")
+            else:
+                out["V5"] = _mk(spec, compute_v5_option_pcr(src, self._as_of))
+
+        # V4
+        spec = spec_by_id_or_none("V4")
+        if spec:
+            src = sources.get("index_amount")
+            if isinstance(src, Exception):
+                out["V4"] = _failed(spec, src)
+            elif src is None:
+                out["V4"] = _gap(spec, "index turnover series unavailable")
+            else:
+                out["V4"] = _mk(spec, compute_v4_turnover_ratio(src, self._as_of))
 
         return out
 
@@ -381,6 +602,89 @@ class CapitalRegimeService:
             summaries=summaries,
             notes=notes,
         )
+
+
+def _etf_share_repo():
+    from src.repositories.capital_regime_etf_repo import CapitalRegimeEtfShareRepository
+
+    return CapitalRegimeEtfShareRepository()
+
+
+def _s6_with_history(df: pd.DataFrame, as_of: str | date | None):
+    """ETF 份额变化率：优先用当次取到的两日，否则退到库里最近一天。
+
+    交易所接口只给单日快照且偶发返回空，所以每取到一天就先落库；当天只拿到
+    一份数据时，用库里更早的一份当基准，跨期天数由 ``compute_s6_etf_share_change``
+    如实标出（超过 5 天记 stale）。
+    """
+
+    normalized = pd.to_datetime(df["date"]).dt.strftime("%Y-%m-%d")
+    dates = sorted(normalized.unique())
+    latest = dates[-1]
+    repo = None
+    try:
+        repo = _etf_share_repo()
+        for day in dates:
+            shares = df[normalized == day].groupby("code")["shares"].sum().to_dict()
+            repo.save(day, {str(k): float(v) for k, v in shares.items()})
+    except Exception as exc:  # noqa: BLE001 - 落库失败不影响读数
+        logger.warning("persist etf shares failed: %s", exc)
+        repo = None
+
+    if len(dates) >= 2:
+        return compute_s6_etf_share_change(df, as_of)
+
+    previous = None
+    if repo is not None:
+        try:
+            previous = repo.latest_before(latest)
+        except Exception as exc:  # noqa: BLE001
+            logger.warning("load etf share baseline failed: %s", exc)
+    if not previous:
+        return compute_s6_etf_share_change(df, as_of)
+
+    prev_date, prev_map = previous
+    baseline = pd.DataFrame(
+        {
+            "date": pd.to_datetime(prev_date),
+            "code": list(prev_map),
+            "name": list(prev_map),
+            "shares": list(prev_map.values()),
+        }
+    )
+    merged = pd.concat([baseline, df], ignore_index=True)
+    reading = compute_s6_etf_share_change(merged, as_of)
+    if reading.status is not DataStatus.MISSING:
+        reading.note = (reading.note or "") + f"（今日仅取到一份快照，基准取自本地库 {prev_date}）"
+    return reading
+
+
+def _s6_from_store():
+    """取数失败时的兜底：用本地库最近两天的份额算变化，并说明来源。"""
+
+    try:
+        rows = _etf_share_repo().latest(2)
+    except Exception as exc:  # noqa: BLE001
+        logger.warning("load stored etf shares failed: %s", exc)
+        return None
+    if len(rows) < 2:
+        return None
+    frames = [
+        pd.DataFrame(
+            {
+                "date": pd.to_datetime(day),
+                "code": list(payload),
+                "name": list(payload),
+                "shares": list(payload.values()),
+            }
+        )
+        for day, payload in rows
+    ]
+    reading = compute_s6_etf_share_change(pd.concat(frames, ignore_index=True), None)
+    if reading.status is DataStatus.MISSING:
+        return None
+    reading.note = (reading.note or "") + "（本次未取到新数据，读数取自本地库最近两个快照）"
+    return reading
 
 
 def _summarise(layer: Layer, metrics: list[MetricResult]) -> LayerSummary:

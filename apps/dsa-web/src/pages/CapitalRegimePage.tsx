@@ -3,6 +3,7 @@ import { useCallback, useEffect, useMemo, useRef, useState } from 'react';
 import { Info, Landmark, RefreshCw } from 'lucide-react';
 import { capitalRegimeApi } from '../api/capitalRegime';
 import { AppPage, Badge, Button, Card, EmptyState, InlineAlert, Loading, PageHeader } from '../components/common';
+import LayerOverview from '../components/capitalRegime/LayerOverview';
 import { useUiLanguage } from '../contexts/UiLanguageContext';
 import type {
   CapitalRegimeDataStatus,
@@ -136,12 +137,13 @@ const CapitalRegimePage: React.FC = () => {
     document.title = `${t('capitalRegime.title')} - DSA`;
   }, [t]);
 
-  const load = useCallback(async () => {
+  // 默认读库（force=false）；只有点「刷新」才带 refresh=true 重新抓上游。
+  const load = useCallback(async (force = false) => {
     const generation = ++requestGeneration.current;
     setLoading(true);
     setError('');
     try {
-      const next = await capitalRegimeApi.getSnapshot();
+      const next = await capitalRegimeApi.getSnapshot(undefined, { refresh: force });
       if (generation !== requestGeneration.current) return;
       setSnapshot(next);
     } catch {
@@ -154,7 +156,7 @@ const CapitalRegimePage: React.FC = () => {
   }, [t]);
 
   useEffect(() => {
-    void load();
+    void load(false);
     return () => {
       requestGeneration.current += 1;
     };
@@ -207,6 +209,12 @@ const CapitalRegimePage: React.FC = () => {
           {snapshot ? (
             <span className="text-xs text-muted-text">
               {t('capitalRegime.generatedAt')}: {formatDateTime(snapshot.generatedAt)}
+              {' · '}
+              {t(
+                snapshot.servedFrom === 'db'
+                  ? 'capitalRegime.servedFrom.db'
+                  : 'capitalRegime.servedFrom.fresh',
+              )}
             </span>
           ) : null}
           <Button
@@ -214,7 +222,7 @@ const CapitalRegimePage: React.FC = () => {
             variant="secondary"
             isLoading={loading}
             loadingText={t('capitalRegime.refreshing')}
-            onClick={() => void load()}
+            onClick={() => void load(true)}
           >
             <RefreshCw className="h-4 w-4" />
             {t('capitalRegime.refresh')}
@@ -252,32 +260,7 @@ const CapitalRegimePage: React.FC = () => {
 
       {snapshot ? (
         <>
-          <div className="grid gap-3 md:grid-cols-3">
-            {LAYER_ORDER.map((layer) => {
-              const summary = snapshot.summaries[layer];
-              if (!summary) return null;
-              return (
-                <div key={layer} className="rounded-xl border border-border/75 bg-card/85 px-4 py-3">
-                  <div className="text-xs text-secondary-text">
-                    {t(`capitalRegime.layer.${layer}` as Parameters<typeof t>[0])}
-                  </div>
-                  <div className="mt-2 text-2xl font-semibold text-foreground">
-                    {summary.dataStatusCount.ok ?? 0}
-                    <span className="text-sm font-normal text-muted-text">
-                      {' / '}
-                      {summary.total} {t('capitalRegime.coverageReadable')}
-                    </span>
-                  </div>
-                  <div className="mt-1 text-xs text-muted-text">
-                    {t('capitalRegime.tileNote', {
-                      pending: summary.implementationStatusCount.pending_design ?? 0,
-                      missing: summary.implementationStatusCount.not_implemented ?? 0,
-                    })}
-                  </div>
-                </div>
-              );
-            })}
-          </div>
+          <LayerOverview snapshot={snapshot} />
 
           {snapshot.notes.length > 0 ? (
             <div className="flex items-start gap-2 rounded-lg border border-border/60 bg-surface/50 px-3 py-2 text-xs text-muted-text">

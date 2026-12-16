@@ -94,11 +94,13 @@ _MARKET_GUIDELINES = {
     "hk": {
         "zh": (
             "- 本次分析对象为 **港股**（香港交易所上市股票）。\n"
-            "- 港股无涨跌停限制，支持 T+0 交易，需关注港币汇率、南北向资金流及联交所特有规则。"
+            "- 港股无涨跌停限制，支持 T+0 交易，需关注港币汇率、南北向资金流及联交所特有规则。\n"
+            "- 当前未接入交易所级实时源，港股报价存在延迟（分钟级至 15 分钟不等）；不得把该价格当作实时成交价，短线买卖点仅作参考。"
         ),
         "en": (
             "- This analysis covers a **Hong Kong stock** (listed on HKEX).\n"
-            "- HK stocks have no daily price limits, allow T+0 trading. Consider HKD FX, Southbound/Northbound flows, and HKEX-specific rules."
+            "- HK stocks have no daily price limits, allow T+0 trading. Consider HKD FX, Southbound/Northbound flows, and HKEX-specific rules.\n"
+            "- No exchange-grade real-time feed is configured; HK quotes are delayed (from minutes up to 15 minutes). Do not treat them as live execution prices; intraday timing signals are indicative only."
         ),
     },
     "us": {

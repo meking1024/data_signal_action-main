@@ -24,6 +24,7 @@ GET /api/v1/capital-regime
 | --- | --- | --- | --- |
 | `date` | string | 否 | 目标日期 `YYYY-MM-DD`。默认取各指标最新可得读数 |
 | `layers` | string | 否 | 逗号分隔的层过滤：`env` / `struct` / `vol`。默认三层全返回 |
+| `refresh` | bool | 否 | `false`（默认）读本地库缓存；`true` 重新抓上游并按 `as_of` 覆盖当日缓存 |
 
 非法 `layers` 或 `date` 返回 400，响应体形如：
 
@@ -31,12 +32,32 @@ GET /api/v1/capital-regime
 {"error": "invalid_layers", "message": "Unknown layer(s): bad. Allowed: env, struct, vol."}
 ```
 
+### 缓存行为
+
+快照按 `as_of` 日期落库到 `capital_regime_snapshots`（一行一份完整三层 JSON）：
+
+- **页面打开不取数**：默认请求只读库，命中时毫秒级返回，`served_from=db`。
+- **只有 `refresh=true` 才抓上游**：耗时约 30–75 秒（CNH HIBOR 最慢），生成后覆盖当日那一行，`served_from=fresh`。
+- **库为空时自动生成一次**：首次访问（或换了新日期）没有缓存，会现场生成并落库，否则页面会空白。
+- **只请求部分层不落库**：`layers` 非空时即使现场生成也不写库，避免把「只取了一层」的半份数据当成当日完整快照。
+- **落库失败不影响返回**：缓存是优化不是正确性前提，失败只记日志。可用 `CAPITAL_REGIME_PERSIST_SNAPSHOT=0` 关闭。
+
+响应里的 `served_from` 就是给前端显示「本地库缓存 / 本次实时」用的；`generated_at` 是这份数据真正生成的时间，不是请求时间。
+
+### ETF 份额基准
+
+S6 需要「今天 vs 上一个交易日」，但上交所只给单日快照、且偶发返回空。因此每次取到的份额都按日期存进 `capital_regime_etf_shares`（一行一天，payload 为 `{代码: 份额}`）：
+
+- 当次取到两天 → 直接用这两天算；
+- 只取到一天 → 当天那份先落库，再取库里更早的一天当基准，读数 `note` 会写明「基准取自本地库 YYYY-MM-DD」，跨期超过 5 个自然日记 `stale`。
+
 ### 响应结构
 
 ```json
 {
-  "as_of": "2026-12-11",
-  "generated_at": "2026-12-12T01:10:01",
+  "as_of": "2026-12-16",
+  "generated_at": "2026-12-16T21:28:36",
+  "served_from": "db",
   "layers": {"env": [...], "struct": [...], "vol": [...]},
   "summaries": {"env": {...}, "struct": {...}, "vol": {...}},
   "notes": ["本接口仅记录宏观资金环境读数，不输出档位判定、评分或配置动作，不构成任何投资建议。"]
@@ -98,6 +119,28 @@ GET /api/v1/capital-regime
 
 访问 `/capital-regime`（侧边栏「资金环境 / Funding」）。页面只做展示：三层分区、按层筛选、状态徽章、缺口显式标注，不提供汇总评分或操作建议。首次进入会请求全量快照，冷启动可能需要 30–75 秒。
 
+### 页面总览区块
+
+22 项指标加 30 多条口径提示平铺下来需要滚动 4–5 屏，因此页面顶部有一个总览区块（`LayerOverview`），数据全部来自快照本身，前端不加任何计算：
+
+1. **三层各一行**：层名与职责、`n/m 可读`（来自 `coverage_effective`）、**结论标签**（1–2 个）、一句话依据、缺口指标 ID、波动层的 `market_phase`。
+2. **口径提示折叠区**：3 条描述性信号（如「总量口径 79.0% 与等权口径 33.9% 分歧，属口径差异，不是矛盾」）默认折叠，展开才看。
+3. **状态图例**：说明绿色「正常」= `data_status=ok`，只代表取到当期数，不代表市场健康。
+
+解读措辞分三段：L1 事实（读数本身）、L2 描述性解读（必须带参照物）、L3a 状态判定（「资金面中性偏松」这类结论）均可上页面，L3b 预测与 L3c 动作（买卖、仓位、目标价）不写。
+
+**结论标签的判定区间**集中在 `apps/dsa-web/src/components/capitalRegime/verdicts.ts`，全部为经验设定、未经回测，页面脚注会写出具体数字：
+
+| 层 | 判据 | 区间 |
+| --- | --- | --- |
+| 环境层 | E6 = DR007 − 政策利率（bp） | ≤0 偏松 / 0–15 中性偏松 / 15–40 紧平衡 / >40 偏紧 |
+| 结构层·位置 | S2 等权估值分位（%） | <30 偏低 / 30–70 居中 / >70 偏高 |
+| 结构层·赔率 | S3 股债利差（pp） | ≥2.5 较厚 / 1.0–2.5 不厚 / <1.0 偏薄 |
+| 波动层·量能 | V4 量比 | ≤0.98 缩量 / 0.98–1.02 平量 / ≥1.02 放量 |
+| 波动层·广度 | V1 上涨家数占比（%） | <30 普跌 / 30–70 分化 / >70 普涨 |
+
+关键判据缺失时该层不给结论，显示「关键判据缺失」，不拿其它指标凑。一句话解读只覆盖白名单 12 项指标（env E5/E6/E4/E1、struct S1/S2/S3/S5、vol V1/V2/V4），其余指标仍在下方明细卡里看。措辞由 `scripts/check-capital-regime-wording.py` 把关。
+
 ## 当前指标状态
 
 | ID | 指标 | 层 | 单位 | 状态 |
@@ -113,19 +156,19 @@ GET /api/v1/capital-regime
 | E9 | USDCNH | env | 元 | implemented |
 | E10 | CNH HIBOR 隔夜 | env | % | implemented（约 40 秒，按日缓存） |
 | S1 | 全A总市值/GDP | struct | % | implemented |
-| S2 | 全市场等权 PE 分位 | struct | % | pending_design（算法待 T4） |
-| S3 | 股债利差 ERP | struct | % | pending_design |
+| S2 | 全市场 PE 分位（中位数，估值代理） | struct | % | implemented（中位数 PE，60 个月窗口） |
+| S3 | 股债利差 ERP（估值代理） | struct | pp | implemented |
 | S4 | 汇金/中证金融持仓 | struct | 股/% | not_implemented（需自建季报解析） |
-| S5 | IF 年化基差率 | struct | % | pending_design（现货口径待 T10） |
+| S5 | IF 年化基差率（主力合约） | struct | % | implemented（优先具体合约及其真实交割日，365 自然日年化） |
 | S6 | 宽基 ETF 份额变化率 | struct | % | pending_design |
 | S7 | 恒生指数趋势 | struct | 点位/无量纲 | implemented |
 | V1 | 市场广度 | vol | % | implemented |
 | V2 | 额价差 | vol | pp | implemented |
 | V3 | TRIN | vol | 无量纲 | implemented |
-| V4 | 量比 | vol | 倍 | pending_design（N 待定） |
+| V4 | 量比（上证综指成交额代理） | vol | 倍 | implemented（5 日窗口） |
 | V5 | 期权 PCR | vol | 无量纲 | not_implemented（需期权链） |
 
-合计 22 项：`implemented` 13、`pending_design` 6、`not_implemented` 3。
+合计 22 项：`implemented` 17、`pending_design` 2（E8、S6）、`not_implemented` 3（E7、S4、V5）。
 
 ## 口径要点
 
@@ -146,9 +189,11 @@ GET /api/v1/capital-regime
 **结构层**
 
 - **S1**：分子当日市值、分母最近四季 GDP，时点不同步。看长期位置，不作精确估值或短期择时依据。
-- **S2**：数据源已含现成分位字段，T4 只需选定字段口径。
+- **S2**：口径已定（2026-12-13）——全市场中位数 PE（`middlePETTM`）作为**估值代理**，5 年即 60 个月滚动窗口，10 年作对照。它不是加权整体法 PE，不能与指数加权 PE 直接比较。源为月频，`detail.window_months` 是实际月数，`window_sufficient=false` 时分位仅供短期参考。
+- **S3**：ERP = 100 / 中位数 PE − 10Y 国债收益率，单位 pp。这是「中位数 PE 倒数」的**估值代理**，不等于加权盈利收益率 ERP。PE 月频、国债日频，两侧日期分别返回在 `detail.pe_date` / `detail.cn_10y_date`；相差超过 31 天会在 `note` 提示，不做插值。
 - **S4**：季报十大股东有披露滞后；市值变化不等于持股数量变化。当前无现成接口。
-- **S5 / S6**：算法未定（T10 / 归一化方式），当前无读数，不能拿指标名称代替实际值。
+- **S5**：口径已定（2026-12-13）——先取当前主力**具体合约**（`match_main_contract(cffex)` → 如 `IF2612`）及其真实交割日（合约月第三个周五），对沪深 300 收盘算 `(F−S)/S × 365 / 剩余自然日`。看 `detail.contract` 与 `detail.expiry_is_approx`：后者为 `true` 表示只能拿到连续 IF0、到期日按行情月推算，换月附近读数不可当精确值。临近交割年化值放大属正常，`detail.basis_pct` 是未年化基差，判读优先看它。
+- **S6**：仍未实现——`fund_etf_fund_info_em` 只返回净值，没有份额；`fund_etf_spot_em` 于 2026-12-13 返回 502。需另找份额源后再定归一化方式。
 - **S7**：外部风险偏好的验证项；与 A 股领先关系不固定，不作单独预测信号。
 
 **波动层**
@@ -157,7 +202,8 @@ GET /api/v1/capital-regime
 - **V1**：不计个股权重与涨幅大小，广度不等于涨跌幅。
 - **V2 / V3**：共用涨跌家数和成交额输入，同属一个证据族（`source_family=cn_breadth_amount`），不可当两份独立证据。
 - **V3**：描述成交结构，不是方向保证；上涨额、下跌额、下跌家数任一为 0 时返回 `not_applicable`。
-- **V4 / V5**：未实现。周期、标的与成交量/持仓量口径均需先确定。
+- **V4**：口径已定（2026-12-13）——当日成交额 / 前 5 个交易日均额，5 日窗口与个股 `volume_ratio` 一致。分子分母都取**上证综指成交额**，只是全市场活跃度的代理，不是全市场成交额本身；只读比值，不用绝对金额。
+- **V5**：未实现。需期权链数据，成交量/持仓量口径未定。
 
 ## 缓存与耗时
 

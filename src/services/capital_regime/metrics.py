@@ -94,6 +94,30 @@ def compute_bond_yield(df: pd.DataFrame, col: str, as_of: date | str | None) -> 
     return Reading(round(float(row[col]), 4), _iso(row["date"]), DataStatus.OK)
 
 
+# ---------------------------------------------------------------- E7
+def compute_e7_ncd(df: pd.DataFrame, as_of: date | str | None) -> Reading:
+    """AAA 1Y negotiable-CD yield.
+
+    The 1Y node is not published every day; when the source stops at 11M the
+    latest shorter node is used and ``term_years`` says so, so the reading is
+    never silently labelled 1Y.
+    """
+
+    if df is None or df.empty:
+        return Reading(None, None, DataStatus.MISSING, {"reason": "empty ncd series"})
+    row = _last_on_or_before(df, "ncd_1y", _as_ts(as_of))
+    if row is None:
+        return Reading(None, None, DataStatus.MISSING, {"reason": "no ncd value on or before as_of"})
+    term = float(row.get("term_years")) if "term_years" in row else None
+    return Reading(
+        round(float(row["ncd_1y"]), 4),
+        _iso(row["date"]),
+        DataStatus.OK,
+        {"term_years": term, "target_term_years": 1.0},
+        note=None if term is None or abs(term - 1.0) < 1e-6 else "1Y 节点缺失，取 1 年内最长节点（见 term_years）",
+    )
+
+
 # ---------------------------------------------------------------- E4
 def compute_e4_spread(
     df: pd.DataFrame,
@@ -440,3 +464,500 @@ def compute_breadth_block(snapshot: pd.DataFrame) -> dict[str, Reading]:
         out["V3"] = Reading(v3, as_of, DataStatus.OK, dict(base), note=degraded_note)
 
     return out
+
+
+# ---------------------------------------------------------------- S2
+def compute_s2_market_pe_percentile(df: pd.DataFrame, as_of: date | str | None) -> Reading:
+    """全市场（中位数）PE 在近 5 年（60 个月）内的分位。
+
+    口径（2026-12-13 决策）：中位数 PE，5 年滚动窗口，10 年作对照。
+    源为月频，故窗口以"月"计，不按交易日。
+    """
+
+    if df is None or df.empty:
+        return Reading(None, None, DataStatus.MISSING, {"reason": "empty series"})
+
+    cutoff = _as_ts(as_of)
+    window = df[df["date"] <= cutoff].dropna(subset=["middle_pe"]).tail(60)
+    if len(window) < 24:
+        return Reading(
+            None,
+            _iso(window["date"].iloc[-1]) if len(window) else None,
+            DataStatus.STALE,
+            {"window_months": int(len(window)), "reason": "window shorter than 24 months"},
+        )
+
+    latest = window.iloc[-1]
+    pe = float(latest["middle_pe"])
+    n = len(window)
+    pct = float((window["middle_pe"] < pe).sum()) / (n - 1) * 100.0
+
+    detail = {
+        "middle_pe": round(pe, 2),
+        "window_months": int(n),
+        "window_target_months": 60,
+        "window_sufficient": bool(n >= 60),
+    }
+    note = None
+    if n < 60:
+        note = f"源仅 {n} 个月可用，5 年窗口未满，分位仅供短期参考。"
+    return Reading(round(pct, 2), _iso(latest["date"]), DataStatus.OK, detail, note)
+
+
+# ---------------------------------------------------------------- S3
+def compute_s3_erp(pe_df: pd.DataFrame, bond_df: pd.DataFrame, as_of: date | str | None) -> Reading:
+    """股债利差 ERP = 100 / PE − 10Y 国债收益率（百分点）。
+
+    PE 与 S2 同口径（全市场中位数，月频）；国债取最近一个可得交易日。
+    两侧日期不同步时原样返回两个日期，不做插值。
+    """
+
+    if pe_df is None or pe_df.empty:
+        return Reading(None, None, DataStatus.MISSING, {"reason": "market pe unavailable"})
+    if bond_df is None or bond_df.empty:
+        return Reading(None, None, DataStatus.MISSING, {"reason": "bond yields unavailable"})
+
+    cutoff = _as_ts(as_of)
+    pe_rows = pe_df[pe_df["date"] <= cutoff].dropna(subset=["middle_pe"])
+    bond_rows = bond_df[bond_df["date"] <= cutoff].dropna(subset=["cn_10y"])
+    if pe_rows.empty or bond_rows.empty:
+        return Reading(None, None, DataStatus.MISSING, {"reason": "no observation before as_of"})
+
+    pe_row, bond_row = pe_rows.iloc[-1], bond_rows.iloc[-1]
+    pe = float(pe_row["middle_pe"])
+    if pe <= 0:
+        return Reading(None, None, DataStatus.INVALID, {"reason": "non-positive pe", "pe": pe})
+
+    yield_pct = float(bond_row["cn_10y"])
+    erp = 100.0 / pe - yield_pct
+
+    detail = {
+        "pe_middle": round(pe, 2),
+        "pe_date": _iso(pe_row["date"]),
+        "cn_10y": round(yield_pct, 4),
+        "cn_10y_date": _iso(bond_row["date"]),
+    }
+    gap_days = abs((pd.Timestamp(pe_row["date"]) - pd.Timestamp(bond_row["date"])).days)
+    note = None
+    if gap_days > 31:
+        note = f"PE 与国债日期相差 {gap_days} 天（PE 为月频），利差仅供量级参考。"
+    return Reading(round(erp, 2), _iso(pe_row["date"]), DataStatus.OK, detail, note)
+
+
+# ---------------------------------------------------------------- S5
+def _third_friday(year: int, month: int) -> pd.Timestamp:
+    """当月第三个周五（股指期货交割日）。"""
+
+    first = pd.Timestamp(year=year, month=month, day=1)
+    offset = (4 - first.weekday()) % 7  # 周五 weekday == 4
+    return first + pd.Timedelta(days=offset + 14)
+
+
+def _next_expiry(ts: pd.Timestamp) -> pd.Timestamp:
+    """给定日期之后（含当日）最近一个交割日。"""
+
+    expiry = _third_friday(ts.year, ts.month)
+    if expiry < ts.normalize():
+        nxt = pd.Timestamp(year=ts.year, month=ts.month, day=1) + pd.offsets.MonthBegin(1)
+        expiry = _third_friday(nxt.year, nxt.month)
+    return expiry
+
+
+# ---------------------------------------------------------------- S4
+def compute_s4_sovereign_holdings(df: pd.DataFrame, as_of: date | str | None = None) -> Reading:
+    """Sovereign-fund share count, latest report period vs the one before.
+
+    Quarterly and published with about a one-quarter lag, so ``as_of`` means
+    "the latest report period available", not the observation date. The basket
+    is a fixed sample (the four big banks), not 汇金's whole book.
+    """
+
+    if df is None or df.empty:
+        return Reading(None, None, DataStatus.MISSING, {"reason": "no sovereign holding rows"})
+
+    usable = df.copy()
+    usable["period"] = usable["period"].astype(str)
+    cutoff = _as_ts(as_of).strftime("%Y%m%d")
+    usable = usable[usable["period"] <= cutoff]
+    periods = sorted(usable["period"].unique())
+    if len(periods) < 2:
+        return Reading(
+            None, None, DataStatus.MISSING,
+            {"reason": "need two report periods", "periods": periods},
+        )
+    cur_period, prev_period = periods[-1], periods[-2]
+    cur = usable[usable["period"] == cur_period]
+    prev = usable[usable["period"] == prev_period]
+    cur_total = float((cur["hj_shares"].fillna(0) + cur["zj_shares"].fillna(0)).sum())
+    prev_total = float((prev["hj_shares"].fillna(0) + prev["zj_shares"].fillna(0)).sum())
+    if prev_total <= 0:
+        return Reading(None, None, DataStatus.MISSING, {"reason": "previous period total is zero"})
+
+    change_pct = (cur_total / prev_total - 1.0) * 100.0
+    by_stock = {}
+    for _, row in cur.iterrows():
+        code = str(row["code"])
+        prev_row = prev[prev["code"].astype(str) == code]
+        prev_shares = 0.0
+        if not prev_row.empty:
+            prev_shares = float(prev_row.iloc[0]["hj_shares"] + prev_row.iloc[0]["zj_shares"])
+        by_stock[code] = {
+            "name": row["name"],
+            "hj_shares": float(row["hj_shares"]),
+            "zj_shares": float(row["zj_shares"]),
+            "prev_total": prev_shares,
+        }
+
+    return Reading(
+        round(change_pct, 3),
+        cur_period[:4] + "-" + cur_period[4:6] + "-" + cur_period[6:],
+        DataStatus.OK,
+        {
+            "period": cur_period,
+            "prev_period": prev_period,
+            "total_shares": round(cur_total, 0),
+            "prev_total_shares": round(prev_total, 0),
+            "basket": sorted(by_stock),
+            "by_stock": by_stock,
+        },
+        note="季频、滞后约一季：取最近两个报告期的十大股东持股数量。样本仅四大行（工/建/农/中），不代表汇金全部持仓（ETF、券商等未覆盖）。",
+    )
+
+
+def compute_s5_if_basis(if_df: pd.DataFrame, spot_df: pd.DataFrame, as_of: date | str | None) -> Reading:
+    """IF 主力合约年化基差率 = (F − S) / S × 365 / 剩余天数 × 100。
+
+    口径（2026-12-13 决策）：主力连续合约，现货用沪深 300 收盘，
+    年化按 365 自然日，剩余天数算到当月第三个周五。
+    """
+
+    if if_df is None or if_df.empty:
+        return Reading(None, None, DataStatus.MISSING, {"reason": "if futures unavailable"})
+    if spot_df is None or spot_df.empty:
+        return Reading(None, None, DataStatus.MISSING, {"reason": "hs300 spot unavailable"})
+
+    cutoff = _as_ts(as_of)
+    fut_rows = if_df[if_df["date"] <= cutoff].dropna(subset=["close"])
+    if fut_rows.empty:
+        return Reading(None, None, DataStatus.MISSING, {"reason": "no futures bar before as_of"})
+
+    fut_row = fut_rows.iloc[-1]
+    fut_date = pd.Timestamp(fut_row["date"])
+    fut_price = float(fut_row["close"])
+
+    # 现货取同一交易日；若当日缺（停市/未更新），退回之前最近一个交易日
+    spot_rows = spot_df[spot_df["date"] <= fut_date].dropna(subset=["close"])
+    if spot_rows.empty:
+        return Reading(None, None, DataStatus.MISSING, {"reason": "no spot bar before futures date"})
+    spot_row = spot_rows.iloc[-1]
+    spot_price = float(spot_row["close"])
+    if spot_price <= 0:
+        return Reading(None, None, DataStatus.INVALID, {"reason": "non-positive spot", "spot": spot_price})
+
+    # 合约身份由 fetcher 放在 attrs：能拿到具体合约（IF2612）就用它的真实
+    # 到期日；只有连续序列（IF0）时，只能按行情月推算，必须标成近似——
+    # 连续序列在交割日前就可能切月，用行情月推算在换月附近会把到期日算错。
+    contract = None
+    contract_expiry = None
+    approx_expiry = True
+    try:
+        contract = if_df.attrs.get("contract")
+        approx_expiry = bool(if_df.attrs.get("approx", True))
+        raw_expiry = if_df.attrs.get("expiry")
+        contract_expiry = pd.Timestamp(raw_expiry) if raw_expiry else None
+    except Exception:  # noqa: BLE001 - attrs 缺失时按连续合约处理
+        pass
+
+    if contract_expiry is not None and not approx_expiry and fut_date.normalize() <= contract_expiry:
+        expiry = contract_expiry
+        approx_expiry = False
+    else:
+        expiry = _next_expiry(fut_date)
+        approx_expiry = True
+
+    days_left = max((expiry - fut_date.normalize()).days, 1)
+    basis = (fut_price - spot_price) / spot_price * 100.0
+    annualized = basis * 365.0 / days_left
+
+    detail = {
+        "futures_close": round(fut_price, 2),
+        "futures_date": _iso(fut_date),
+        "spot_close": round(spot_price, 2),
+        "spot_date": _iso(spot_row["date"]),
+        "expiry": _iso(expiry),
+        "days_to_expiry": int(days_left),
+        "basis_pct": round(basis, 4),
+        "contract": contract or "IF0",
+        "expiry_is_approx": approx_expiry,
+    }
+    notes = []
+    if _iso(spot_row["date"]) != _iso(fut_date):
+        notes.append("现货与期货不是同一交易日，基差含时间差；仅作方向参考。")
+    if approx_expiry:
+        notes.append("到期日按行情月第三个周五推算（未能映射到具体合约），换月附近年化值可能失真。")
+    note = " ".join(notes) or None
+    return Reading(round(annualized, 2), _iso(fut_date), DataStatus.OK, detail, note)
+
+
+# ---------------------------------------------------------------- V4
+# ---------------------------------------------------------------- S6
+def compute_s6_etf_share_change(df: pd.DataFrame, as_of: date | str | None = None) -> Reading:
+    """Day-over-day change of the aggregate broad-base ETF share count.
+
+    Aggregate = sum of shares across the pool; the change is expressed in
+    percent of the previous day's total, so a large fund carries more weight
+    than a small one (that is the intended "money actually moved" reading).
+    """
+
+    if df is None or df.empty:
+        return Reading(None, None, DataStatus.MISSING, {"reason": "empty etf share series"})
+    cutoff = _as_ts(as_of)
+    usable = df[df["date"] <= cutoff]
+    dates = sorted(usable["date"].unique())
+    if len(dates) < 2:
+        return Reading(
+            None, None, DataStatus.MISSING,
+            {"reason": "need two snapshots to compute a change", "dates": [str(d)[:10] for d in dates]},
+        )
+    cur_date, prev_date = dates[-1], dates[-2]
+    cur = usable[usable["date"] == cur_date].groupby("code")["shares"].sum()
+    prev = usable[usable["date"] == prev_date].groupby("code")["shares"].sum()
+    common = cur.index.intersection(prev.index)
+    if len(common) == 0:
+        return Reading(None, None, DataStatus.MISSING, {"reason": "no overlapping ETF codes"})
+    total_cur = float(cur[common].sum())
+    total_prev = float(prev[common].sum())
+    if total_prev <= 0:
+        return Reading(None, None, DataStatus.MISSING, {"reason": "previous total is zero"})
+    change_pct = (total_cur / total_prev - 1.0) * 100.0
+    per_code = {
+        str(code): round((float(cur[code]) / float(prev[code]) - 1.0) * 100.0, 3)
+        for code in common
+        if float(prev[code]) > 0
+    }
+    gap_days = int((pd.Timestamp(cur_date) - pd.Timestamp(prev_date)).days)
+    # A missing snapshot in between means this is a multi-day change, not a
+    # daily one; flag it instead of quietly presenting it as day-over-day.
+    stale = gap_days > 5
+    note = "上交所宽基 ETF 池合计份额环比；交易所披露滞后一个交易日，深市未纳入。"
+    if stale:
+        note = f"上交所宽基 ETF 池合计份额变化，跨 {gap_days} 个自然日（中间交易日快照缺失）；深市未纳入。"
+    return Reading(
+        round(change_pct, 3),
+        _iso(cur_date),
+        DataStatus.STALE if stale else DataStatus.OK,
+        {
+            "gap_days": gap_days,
+            "prev_date": _iso(prev_date),
+            "pool": sorted(str(c) for c in common),
+            "total_shares_10k": round(total_cur, 2),
+            "prev_total_shares_10k": round(total_prev, 2),
+            "change_by_code_pct": per_code,
+        },
+        note=note,
+    )
+
+
+def compute_v4_turnover_ratio(df: pd.DataFrame, as_of: date | str | None) -> Reading:
+    """量比 = 当日成交额 / 前 5 个交易日均额（不含当日）。
+
+    口径（2026-12-13 决策）：5 日窗口，与个股 ``volume_ratio`` 一致。
+    """
+
+    if df is None or df.empty:
+        return Reading(None, None, DataStatus.MISSING, {"reason": "empty series"})
+
+    cutoff = _as_ts(as_of)
+    window = df[df["date"] <= cutoff].dropna(subset=["amount"])
+    if len(window) < 6:
+        return Reading(
+            None,
+            _iso(window["date"].iloc[-1]) if len(window) else None,
+            DataStatus.STALE,
+            {"observations": int(len(window)), "reason": "need at least 6 bars"},
+        )
+
+    today = window.iloc[-1]
+    prior = window.iloc[-6:-1]
+    avg = float(prior["amount"].mean())
+    if avg <= 0:
+        return Reading(None, None, DataStatus.INVALID, {"reason": "non-positive average amount"})
+
+    ratio = float(today["amount"]) / avg
+    detail = {
+        "amount_today": float(today["amount"]),
+        "avg_amount_5d": round(avg, 2),
+        "window_days": 5,
+    }
+    return Reading(round(ratio, 3), _iso(today["date"]), DataStatus.OK, detail)
+
+
+def _next_business_day(day: pd.Timestamp) -> pd.Timestamp:
+    """Next A-share trading day; falls back to weekday logic if calendar fails."""
+
+    try:
+        from src.core.trading_calendar import get_next_trading_date
+
+        nxt = get_next_trading_date("cn", day.date())
+        if nxt is not None:
+            return pd.Timestamp(nxt)
+    except Exception:  # noqa: BLE001 - calendar is optional at runtime
+        pass
+    nxt = day + pd.Timedelta(days=1)
+    while nxt.weekday() >= 5:
+        nxt += pd.Timedelta(days=1)
+    return nxt
+
+
+def _is_business_day(day: pd.Timestamp) -> bool:
+    try:
+        from src.core.trading_calendar import is_market_open
+
+        return bool(is_market_open("cn", day.date()))
+    except Exception:  # noqa: BLE001
+        return day.weekday() < 5
+
+
+def omo_maturity_date(issue: pd.Timestamp, tenor_days: int) -> pd.Timestamp:
+    """Maturity of one reverse-repo leg.
+
+    隔夜 matures on the next trading day; a term leg matures after ``tenor_days``
+    **natural** days (so a Friday 7-day leg matures the next Friday, and the
+    weekend is simply carried), rolled forward to the next trading day when the
+    landing date is a holiday.
+    """
+
+    issue = pd.Timestamp(issue).normalize()
+    if tenor_days <= 1:
+        return _next_business_day(issue)
+    target = issue + pd.Timedelta(days=int(tenor_days))
+    while not _is_business_day(target):
+        target += pd.Timedelta(days=1)
+    return target
+
+
+def compute_e8_omo(df: pd.DataFrame, as_of: date | str | None = None) -> Reading:
+    """OMO net injection = 投放_t − 到期_t, reverse repo only.
+
+    口径（2026-12-16 用户确认）：按**操作日**归属；只计公开市场逆回购
+    （隔夜 + 7 天等期限，不含 MLF、买断式逆回购、国库现金定存、央票互换）；
+    到期按自然日累加——一笔操作在其期限落到的那一天计入到期，跨周末不外推。
+
+    ``df`` is DataFrame[date, tenor, amount] with 亿元 as the unit.
+    """
+
+    if df is None or df.empty:
+        return Reading(None, None, DataStatus.MISSING, {"reason": "empty OMO series"})
+    frame = df.copy()
+    frame["date"] = pd.to_datetime(frame["date"]).dt.normalize()
+    frame["amount"] = pd.to_numeric(frame["amount"], errors="coerce")
+    frame = frame.dropna(subset=["amount", "tenor"])
+    cutoff = _as_ts(as_of)
+    frame = frame[frame["date"] <= cutoff]
+    if frame.empty:
+        return Reading(None, None, DataStatus.MISSING, {"reason": "no OMO rows before as_of"})
+
+    from src.services.capital_regime.fetchers import omo_tenor_days
+
+    target = pd.Timestamp(frame["date"].max()).normalize()
+    today = frame[frame["date"] == target]
+
+    injected = float(today["amount"].sum())
+    injected_by_tenor = (
+        today.groupby("tenor")["amount"].sum().round(2).to_dict() if not today.empty else {}
+    )
+
+    matured = 0.0
+    matured_detail: list[dict[str, Any]] = []
+    for row in frame.itertuples(index=False):
+        try:
+            tenor_days = omo_tenor_days(str(row.tenor))
+            if omo_maturity_date(row.date, tenor_days) == target:
+                matured += float(row.amount)
+                matured_detail.append(
+                    {"issue_date": _iso(row.date), "tenor": str(row.tenor), "amount": round(float(row.amount), 2)}
+                )
+        except Exception:  # noqa: BLE001 - unknown tenor is skipped, not fatal
+            continue
+
+    net = injected - matured
+    note = (
+        "口径：按操作日归属，只计公开市场逆回购（隔夜与 7 天等期限，不含 MLF、"
+        "买断式逆回购、国库现金定存、央票互换）；到期按期限自然日累加，隔夜计到期日为"
+        "下一个交易日，期限腿落在非交易日顺延。来源为央行公开市场业务交易公告的"
+        "中标量。"
+    )
+    if today.empty:
+        note += "当日尚无逆回购公告，投放记为 0。"
+    return Reading(
+        round(net, 2),
+        _iso(target),
+        DataStatus.OK,
+        {
+            "injected": round(injected, 2),
+            "matured": round(matured, 2),
+            "injected_by_tenor": {str(k): float(v) for k, v in injected_by_tenor.items()},
+            "matured_detail": matured_detail,
+            "maturity_rule": "overnight=next trading day; term=natural days with business-day roll",
+        },
+        note=note,
+    )
+
+
+def compute_v5_option_pcr(
+    df: pd.DataFrame,
+    as_of: date | str | None = None,
+    pool: tuple[str, ...] = ("510050", "510300", "510500"),
+) -> Reading:
+    """期权 PCR = 认沽成交量 / 认购成交量（成交口径，单一口径）。
+
+    口径（2026-12-16）：只取沪市 50ETF / 300ETF / 500ETF 三只标的的期权，
+    合计认沽成交量 ÷ 合计认购成交量，成交口径而非持仓口径——波动层描述的是
+    当日交易结构，成交比持仓更贴近"今天谁在买"。持仓 PCR 只作为 detail 参考，
+    不参与主读数，避免同一指标混两个口径。
+    """
+
+    if df is None or df.empty:
+        return Reading(None, None, DataStatus.MISSING, {"reason": "empty option stats"})
+    frame = df.copy()
+    frame["date"] = pd.to_datetime(frame["date"]).dt.normalize()
+    frame["underlying"] = frame["underlying"].astype(str)
+    cutoff = _as_ts(as_of)
+    frame = frame[(frame["date"] <= cutoff) & (frame["underlying"].isin(pool))]
+    if frame.empty:
+        return Reading(None, None, DataStatus.MISSING, {"reason": "no pooled option rows"})
+    target = frame["date"].max()
+    today = frame[frame["date"] == target]
+    call_vol = float(today["call_vol"].sum())
+    put_vol = float(today["put_vol"].sum())
+    if call_vol <= 0:
+        return Reading(None, None, DataStatus.MISSING, {"reason": "call volume is zero"})
+
+    call_oi = float(today["call_oi"].sum()) if "call_oi" in today else 0.0
+    put_oi = float(today["put_oi"].sum()) if "put_oi" in today else 0.0
+    pcr_vol = put_vol / call_vol
+    pcr_oi = (put_oi / call_oi) if call_oi > 0 else None
+    per_underlying = {
+        str(row.underlying): round(float(row.put_vol) / float(row.call_vol), 3)
+        for row in today.itertuples(index=False)
+        if float(row.call_vol) > 0
+    }
+    missing_pool = [code for code in pool if code not in set(today["underlying"])]
+    note = "口径：沪市 50/300/500ETF 期权合计认沽成交量 ÷ 认购成交量（成交口径）；>1 表示认沽成交多于认购。深市合约与科创 50 期权未纳入。"
+    if missing_pool:
+        note += f" 今日缺标的：{', '.join(missing_pool)}。"
+    return Reading(
+        round(pcr_vol, 3),
+        _iso(target),
+        DataStatus.OK,
+        {
+            "call_vol": round(call_vol, 0),
+            "put_vol": round(put_vol, 0),
+            "pcr_volume": round(pcr_vol, 3),
+            "pcr_open_interest": (round(pcr_oi, 3) if pcr_oi is not None else None),
+            "pcr_by_underlying": per_underlying,
+            "pool": list(pool),
+            "missing_pool": missing_pool,
+        },
+        note=note,
+    )

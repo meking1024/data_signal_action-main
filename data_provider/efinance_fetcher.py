@@ -595,7 +595,14 @@ class EfinanceFetcher(BaseFetcher):
         }
         
         # 重命名列
+        # U4：efinance「成交量」的单位是「手」，项目目标口径是「股」（见 storage.py 的
+        # stock_daily.volume 注释）。此前未换算，导致同表内 Efinance 的 volume 比
+        # Akshare / HithinkFinance 小 100 倍（amount/(volume*close) ≈ 100）。
+        # 只在中文列存在时换算：ETF 路径同样走 get_quote_history，单位一致。
+        volume_is_hands = '成交量' in df.columns
         df = df.rename(columns=column_mapping)
+        if volume_is_hands and 'volume' in df.columns:
+            df['volume'] = pd.to_numeric(df['volume'], errors='coerce') * 100
         
         # Fallback: if OHLC columns are missing (e.g. very old data path), fill from close
         if 'close' in df.columns and 'open' not in df.columns:

@@ -361,7 +361,9 @@ class FutuFetcher(BaseFetcher):
                 start=start_date,
                 end=end_date,
                 ktype=ft.KLType.K_DAY,
-                autype=ft.AuType.NONE,
+                # 入库口径统一为前复权；此前 AuType.NONE 会让港股日线以不复权
+                # 价格混入 stock_daily，除权日出现假跳空。
+                autype=ft.AuType.QFQ,
                 max_count=1000,
             )
             if ret != ft.RET_OK or data is None or data.empty:

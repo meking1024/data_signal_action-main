@@ -50,3 +50,7 @@ class CapitalRegimeResponse(BaseModel):
     layers: dict[str, list[MetricResultResponse]]
     summaries: dict[str, LayerSummaryResponse]
     notes: list[str] = Field(default_factory=list)
+    served_from: str = Field(
+        default="fresh",
+        description="db = 读本地库缓存（页面默认）；fresh = 本次实时抓取上游",
+    )

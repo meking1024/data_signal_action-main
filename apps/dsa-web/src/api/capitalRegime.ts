@@ -42,6 +42,7 @@ type RawSnapshot = {
   layers: Record<string, RawMetric[]>;
   summaries: Record<string, RawSummary>;
   notes: string[];
+  served_from?: string;
 };
 
 function mapMetric(raw: RawMetric): CapitalRegimeMetric {
@@ -80,9 +81,15 @@ function mapSummary(raw: RawSummary): CapitalRegimeLayerSummary {
 const COLD_START_TIMEOUT_MS = 150000;
 
 export const capitalRegimeApi = {
-  async getSnapshot(layers?: CapitalRegimeLayer[]): Promise<CapitalRegimeSnapshot> {
+  async getSnapshot(
+    layers?: CapitalRegimeLayer[],
+    options?: { refresh?: boolean },
+  ): Promise<CapitalRegimeSnapshot> {
+    const params: Record<string, string> = {};
+    if (layers && layers.length) params.layers = layers.join(',');
+    if (options?.refresh) params.refresh = 'true';
     const response = await apiClient.get<RawSnapshot>('/api/v1/capital-regime', {
-      params: layers && layers.length ? { layers: layers.join(',') } : undefined,
+      params: Object.keys(params).length ? params : undefined,
       timeout: COLD_START_TIMEOUT_MS,
     });
     const raw = response.data;
@@ -91,6 +98,7 @@ export const capitalRegimeApi = {
     return {
       asOf: raw.as_of,
       generatedAt: raw.generated_at,
+      servedFrom: raw.served_from === 'db' ? 'db' : 'fresh',
       layers: {
         env: (layersMap.env ?? []).map(mapMetric),
         struct: (layersMap.struct ?? []).map(mapMetric),
